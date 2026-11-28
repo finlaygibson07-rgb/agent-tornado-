@@ -77,6 +77,46 @@ steers the model gets as little as possible:
   and carrier-grade NAT addresses (`100.64/10`) and site-local IPv6.
 - **A manifest cannot declare `/` as a root.**
 
+## V4.2: the audit, finished
+
+Every open item from the 2026-11-09 audit is closed (the brief is `docs/brief-v4.2.md`):
+
+- **The page runs no inline code**: its script moved to `app.js`, and a
+  Content-Security-Policy allows scripts from the bridge only.
+- **The stdlib web reader connects to the address it checked**, so a DNS-rebinding
+  name gets nowhere, and it follows at most 5 redirects, each checked.
+- **An `http` hand** follows no redirects and reads a bounded body.
+- **Importing a run** can fill in values but never choose a hand, and what it fills in
+  asks before it runs. **Installing a manifest** shows what it runs and needs a yes.
+- **The server** drops idle connections, caps concurrent ones, refuses chunked and
+  oversized bodies, sends no CORS, never trusts `Origin: null` or `0.0.0.0`.
+  `--allow-file-origin` and the dead `--host` flag are gone.
+- **Every bridge request has a deadline**, the model's does too while it writes the
+  body, and **Stop aborts what is in flight** (in the fix tab, and ctrl-c in `fix.js`).
+- **The audit log** never records a write's content, caps its lines and rolls over.
+  **Run records** use their own temp files, are fsynced, and a failed save is a 500.
+- Failures that were swallowed are logged; the saved speed is restored.
+- **CI**: `npm test`, and a GitHub Actions workflow running Node and Python 3.9 and
+  3.12 (with Scrapin).
+
+Verified live on this Mac for V4.2 (`scripts/ui-check.py`, Chrome in a throwaway
+profile with real clicks, against a running bridge; 17/17):
+- without the token the hands show **locked**; with it **online**, and the token is
+  wiped from the address bar
+- every tab switches on a real click; no CSP violation and no console error
+- the install dialog lists what a manifest runs, and cancel installs nothing
+- the fix tab asks for leave, takes `fixtures/broken` to green with `qwen2.5:14b`
+  (174s), renders the turns, and the full diff shows the one-line fix
+- Stop ends a run mid-answer in 0.3s
+
+```sh
+python3 hands.py --start --port 8800
+~/.local/share/agent-tornado/venv/bin/python ../scripts/ui-check.py "$PWD"   # from agent-tornado/
+```
+
+Not done: the **ego** engine has still not run live, because no empty Ego Lite profile
+exists yet; it stays off until `egoProfile` names one.
+
 ## V4.1: a longer model timeout, Scrapin installed, ego as the browser
 
 - **The model gets 3 minutes per answer, not 30 seconds.** The first live run with
@@ -157,8 +197,8 @@ A repo outside `$HOME` is refused by the manifests' `roots`; widen them in
 
 Run in this folder, on this machine:
 
-- **266/266 tests pass** — 119 JavaScript (`node --test tornado-behavior.test.js`),
-  147 Python (`python3 -m unittest test_hands`). Twelve of the JavaScript tests are new
+- **312/312 tests pass** (V4.2) — 133 JavaScript (`node --test tornado-behavior.test.js`),
+  179 Python (`python3 -m unittest test_hands`). Twelve of the JavaScript tests are new
   and are the loop's: the copy is made from the repo and only the copy is written, a
   failure is what the model is asked about next, an escape is refused and stops the
   run, the turn limit binds, the write limit binds, a repeated failure with no edit

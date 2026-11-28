@@ -66,17 +66,25 @@ const PROPOSE_SCHEMA = {
    and is asked again for plain JSON rather than failing the build. Either way the
    caller validates the shape: a schema narrows a reply, it does not prove it. */
 async function askModel(model, system, user, schema) {
+  // The deadline covers the body as well as the headers: a model can answer the
+  // headers at once and then take minutes over the reply itself.
   const ask = async format => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), MODEL_TIMEOUT);
     try {
-      return await fetch(MODEL_URL, {
+      const response = await fetch(MODEL_URL, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
         body: JSON.stringify({ model, stream: false, format, messages: [
           { role: 'system', content: system },
           { role: 'user', content: user }
         ] })
       });
+      return { status: response.status, ok: response.ok, payload: response.ok ? await response.json() : null };
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        throw new Error(`the model took longer than ${Math.round(MODEL_TIMEOUT / 1000)}s to answer`);
+      }
+      throw error;
     } finally {
       clearTimeout(timeout);
     }
@@ -84,7 +92,7 @@ async function askModel(model, system, user, schema) {
   let response = await ask(schema || 'json');
   if (schema && response.status === 400) response = await ask('json');
   if (!response.ok) throw new Error('Ollama HTTP ' + response.status);
-  const payload = await response.json();
+  const payload = response.payload;
   const text = payload && payload.message ? payload.message.content : '';
   try {
     return JSON.parse(text || '{}');
@@ -101,10 +109,16 @@ async function askModel(model, system, user, schema) {
    constraints, and asking for both is how a model ends up answering in neither.
    Arguments arrive as an object from Ollama and as a JSON string from some
    models, so both are normalised before the loop sees them. */
-async function chatWithTools(model, messages, tools, timeoutMs) {
+async function chatWithTools(model, messages, tools, timeoutMs, signal) {
   const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : MODEL_TIMEOUT;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), limit);
+  // a Stop button's signal ends the wait too, rather than leaving it to run out
+  const forward = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', forward, { once: true });
+  }
   let payload;
   try {
     const response = await fetch(MODEL_URL, {
@@ -116,11 +130,13 @@ async function chatWithTools(model, messages, tools, timeoutMs) {
   } catch (error) {
     // an abort says "This operation was aborted", which names nothing you can act on
     if (error && error.name === 'AbortError') {
+      if (signal && signal.aborted) throw new Error('stopped');
       throw new Error(`the model took longer than ${Math.round(limit / 1000)}s to answer`);
     }
     throw error;
   } finally {
     clearTimeout(timeout);
+    if (signal) signal.removeEventListener('abort', forward);
   }
   const message = (payload && payload.message) || {};
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];

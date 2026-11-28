@@ -1,0 +1,49 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  javascript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: agent tornado (V4)
+        working-directory: V4/agent-tornado
+        run: npm run test:js
+      - name: agent vortex
+        run: node --test Projects/agent-vortex/channel-behavior.test.js
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the bridge must run on a plain python3 with nothing installed...
+          - python: "3.9"
+            scrapin: false
+          # ...and with Scrapin (scrapling needs 3.10+), the way the launcher runs it
+          - python: "3.12"
+            scrapin: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: install Scrapin
+        if: matrix.scrapin
+        run: pip install "scrapling[fetchers]==0.5.1"
+      - name: manifests
+        working-directory: V4/agent-tornado
+        run: python hands.py --check
+      - name: bridge tests
+        working-directory: V4/agent-tornado
+        run: python -m unittest -v test_hands

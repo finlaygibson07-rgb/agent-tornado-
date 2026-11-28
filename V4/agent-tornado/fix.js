@@ -107,16 +107,20 @@ function bridgeTool(base, token) {
       response = await fetch(base.replace(/\/+$/, '') + '/api/invoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Tornado-Token': token },
-        body: JSON.stringify({ id, args, confirm: !!(options && options.confirm), dryRun: !!(options && options.dryRun) })
+        body: JSON.stringify({ id, args, confirm: !!(options && options.confirm), dryRun: !!(options && options.dryRun) }),
+        signal: options && options.signal
       });
     } catch (error) {
-      return { ok: false, error: 'the bridge did not answer — is it running? (' + error.message + ')', ms: Date.now() - started };
+      const why = options && options.signal && options.signal.aborted ? 'stopped'
+        : 'the bridge did not answer — is it running? (' + error.message + ')';
+      return { id, ok: false, error: why, ms: Date.now() - started, at: Date.now() };
     }
     const body = await response.json().catch(() => ({}));
+    // the same record tools.invoke makes in the page, field for field
     if (!response.ok) {
-      return { ok: false, error: body.error || ('HTTP ' + response.status), status: response.status, ms: Date.now() - started };
+      return { id, ok: false, error: body.error || ('HTTP ' + response.status), status: response.status, ms: Date.now() - started, at: Date.now() };
     }
-    return { ok: true, result: body.result, ms: body.ms != null ? body.ms : Date.now() - started };
+    return { id, ok: true, result: body.result, ms: body.ms != null ? body.ms : Date.now() - started, at: Date.now() };
   };
 }
 
@@ -130,7 +134,7 @@ function loadModelClient() {
   });
   vm.runInContext(code, context, { filename: 'agent-tornado/model.js' });
   return {
-    chatWithTools: (model, messages, tools, timeoutMs) => context.chatWithTools(model, messages, tools, timeoutMs)
+    chatWithTools: (model, messages, tools, timeoutMs, signal) => context.chatWithTools(model, messages, tools, timeoutMs, signal)
   };
 }
 
@@ -191,6 +195,9 @@ async function main() {
 
   const consent = await askLeave(flags);
   const client = loadModelClient();
+  // ctrl-c stops the run the way the fix tab's Stop does: the call in flight is
+  // aborted, the loop ends, and the delta still says what the copy holds
+  const abort = new AbortController();
   const say = text => { if (!flags.quiet) process.stdout.write(text + '\n'); };
 
   const loop = Loop.createLoop({
@@ -201,9 +208,10 @@ async function main() {
     runId: new Date().toISOString().replace(/[:.]/g, '-'),
     maxTurns: flags.turns,
     consent,
-    callTool,
+    callTool: (id, args, options) => callTool(id, args,
+      id === 'repo-delta' || id === 'repo-diff' ? options : Object.assign({}, options, { signal: abort.signal })),
     callModel: ({ messages, tools }) => client.chatWithTools(flags.model, messages, tools,
-      flags.timeout > 0 ? flags.timeout * 1000 : undefined),
+      flags.timeout > 0 ? flags.timeout * 1000 : undefined, abort.signal),
     onEvent: (kind, payload) => {
       if (kind === 'prepared') say('copy   ' + payload.work);
       // the delta is the summary's job, not a turn of its own
@@ -216,7 +224,14 @@ async function main() {
   say('suite  ' + flags.suite + ' · model ' + flags.model + ' · at most ' + (flags.turns || Loop.MAX_TURNS) + ' turns');
   say('leave  ' + (consent ? 'may write in the copy and test' : 'read and test only — no writes'));
 
+  const onInterrupt = () => {
+    process.stderr.write('\nstopping…\n');
+    loop.stop();
+    abort.abort();
+  };
+  process.once('SIGINT', onInterrupt);
   const result = await loop.run();
+  process.removeListener('SIGINT', onInterrupt);
 
   if (flags.diff) {
     const patch = await loop.diff();
@@ -238,7 +253,12 @@ async function main() {
   return result.outcome === 'green' ? 0 : 1;
 }
 
-main().then(code => process.exit(code)).catch(error => {
-  process.stderr.write('fix.js failed: ' + (error && error.stack ? error.stack : error) + '\n');
-  process.exit(1);
-});
+module.exports = { parse, bridgeToken, bridgeTool, describe, USAGE };
+
+// run only as a command, so the suite can require the adapters and test them
+if (require.main === module) {
+  main().then(code => process.exit(code)).catch(error => {
+    process.stderr.write('fix.js failed: ' + (error && error.stack ? error.stack : error) + '\n');
+    process.exit(1);
+  });
+}

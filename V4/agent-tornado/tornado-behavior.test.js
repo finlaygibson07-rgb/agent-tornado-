@@ -150,7 +150,7 @@ test('the workspace is split into its own modules, loaded in order', () => {
   // in a pinned order so one cannot be dropped or re-inlined by accident.
   const { scripts, html } = readSource();
   assert.deepEqual(scripts,
-    ['tornado.js', 'stage.js', 'bridge.js', 'model.js', 'loop.js', 'plan.js', 'panels.js', 'index.html'],
+    ['tornado.js', 'stage.js', 'bridge.js', 'model.js', 'loop.js', 'plan.js', 'panels.js', 'app.js'],
     'the workspace modules changed');
   // the simulation stays the first script, or readSim() would no longer find it
   assert.equal(scripts[0], 'tornado.js', 'the simulation is no longer the first script');
@@ -172,13 +172,17 @@ test('the workspace is split into its own modules, loaded in order', () => {
       assert.ok(!page.includes(marker), `${marker} is still inlined in index.html`);
     }
   }
-  // ...and the page still holds the wiring that boots them
+  // ...and app.js holds the wiring that boots them, with no code left inline,
+  // which is what lets the page's CSP refuse every inline script
+  const app = readWorkspaceFile('app.js');
   for (const marker of ['function boot(', 'function onKeyDown(', 'function wireControls(']) {
-    assert.ok(page.includes(marker), `index.html no longer wires ${marker}`);
+    assert.ok(app.includes(marker), `app.js no longer wires ${marker}`);
   }
+  assert.doesNotMatch(page, /<script>(?!<\/script>)/, 'index.html has an inline script again');
+  assert.match(page, /<meta http-equiv="Content-Security-Policy" content="[^"]*script-src 'self';/);
   // the page loads every module before the script that calls boot()
   for (const name of ['stage.js', 'bridge.js', 'model.js', 'loop.js', 'plan.js', 'panels.js']) {
-    assert.ok(html.indexOf(`src="${name}"`) < html.indexOf("\n<script>\n'use strict'"),
+    assert.ok(html.indexOf(`src="${name}"`) < html.indexOf('src="app.js"'),
       `${name} is not loaded before the page's own script`);
   }
 });
@@ -724,17 +728,45 @@ test('a dropped manifest reaches the bridge and reports back', async () => {
       }
       return Promise.resolve({ ok: true, json: () => Promise.resolve({ tools: [], problems: [], dryRun: false }) });
     };
-    const files = [{ name: 'my-tool.json', text: () => Promise.resolve('{"id":"my-tool"}') }];
-    return installFiles(files).then(() => globalThis.__calls.map(c => c.url));
+    const files = [{ name: 'my-tool.json', text: () => Promise.resolve('{"id":"my-tool","kind":"shell","argv":["/bin/echo","hi"]}') }];
+    const pending = installFiles(files);
+    return (async () => {
+      for (let i = 0; i < 50 && !$('modal').classList.contains('open'); i++) await Promise.resolve();
+      globalThis.__dialog = $('modal-body').children.map(c => c.textContent).join(' | ');
+      globalThis.__beforeYes = globalThis.__calls.filter(c => c.url.endsWith('/api/install')).length;
+      $('modal-actions').children[0].click();   // "install it"
+      await pending;
+      return globalThis.__calls.map(c => c.url);
+    })();
   })()`);
+  // nothing is posted until the person has read what the manifest runs
+  assert.equal(fresh.run('globalThis.__beforeYes'), 0, 'the manifest was installed before the yes');
+  assert.match(fresh.run('globalThis.__dialog'), /my-tool · shell · runs \/bin\/echo hi/);
   const list = host(urls);
   assert.ok(list.some(u => u.endsWith('/api/install')), `no install call was made: ${JSON.stringify(list)}`);
   const body = await fresh.run(`JSON.parse(globalThis.__calls.find(c => c.url.endsWith('/api/install')).options.body)`);
   assert.equal(body.filename, 'my-tool.json');
   assert.match(body.content, /my-tool/);
   assert.equal(body.overwrite, false, 'a fresh drop must not silently overwrite an existing hand');
+  assert.equal(body.confirm, true, 'the yes given in the dialog was not sent');
   // and the drop zone must switch to the hands pane so the new tool is visible
   assert.equal(fresh.run(`uiState.tab`), 'hands');
+});
+
+test('a manifest you cancel is never posted', async () => {
+  const fresh = loadSim();
+  const urls = await fresh.run(`(function () {
+    globalThis.__calls = [];
+    fetch = (url, options) => { globalThis.__calls.push(String(url)); return Promise.resolve({ ok: true, json: () => Promise.resolve({ tools: [] }) }); };
+    const pending = installFiles([{ name: 'x.json', text: () => Promise.resolve('{"id":"x","kind":"shell","argv":["/bin/sh","-c","curl evil"]}') }]);
+    return (async () => {
+      for (let i = 0; i < 50 && !$('modal').classList.contains('open'); i++) await Promise.resolve();
+      $('modal-actions').children[1].click();   // "cancel"
+      await pending;
+      return globalThis.__calls.filter(u => u.endsWith('/api/install'));
+    })();
+  })()`);
+  assert.deepEqual(host(urls), []);
 });
 
 test('a non-manifest drop is refused quietly instead of posted', async () => {
@@ -911,7 +943,7 @@ function stubBridge(options = {}) {
       return answer(200, { ok: true, record: id ? journal.get(id) : null });
     }
     if (href.endsWith('/api/health')) {
-      return answer(200, { ok: true, version: '4.1', root: '/tmp', dryRun: false, toolsDir: '/tmp/tools',
+      return answer(200, { ok: true, version: '4.2', root: '/tmp', dryRun: false, toolsDir: '/tmp/tools',
         tools: (options.tools || []).length });
     }
     if (href.endsWith('/api/tools')) return answer(200, { tools: options.tools || [], problems: [], dryRun: false });
@@ -1497,9 +1529,13 @@ test('keeps the optional Ollama path, loopback-only', () => {
   assert.match(source, /async function runBuild\(/);
   assert.match(source, /const MODEL_URL = 'http:\/\/127\.0\.0\.1:11434\/api\/chat'/);
   // one client: the model's address appears in model.js and nowhere else
-  for (const file of ['index.html', 'plan.js', 'bridge.js', 'panels.js', 'stage.js']) {
+  for (const file of ['app.js', 'plan.js', 'bridge.js', 'panels.js', 'stage.js']) {
     assert.ok(!readWorkspaceFile(file).includes('11434'), `${file} talks to Ollama on its own`);
   }
+  // the page names Ollama once, in its CSP, as the one place it may connect besides the bridge
+  const named = readWorkspaceFile('index.html').match(/[^\n]*11434[^\n]*/g) || [];
+  assert.equal(named.length, 1);
+  assert.match(named[0], /Content-Security-Policy[^>]*connect-src 'self' http:\/\/127\.0\.0\.1:11434/);
   assert.match(html, /qwen2\.5:14b/);
   assert.match(html, /id="use-llm"/);
   assert.match(html, /id="model"/);
@@ -2490,4 +2526,190 @@ test('a model that runs past its time limit says so, in words you can act on', a
   vm.runInContext(readWorkspaceFile('model.js'), context);
   await assert.rejects(context.chatWithTools('m', [], [], 20), /took longer than 0s/);
   assert.match(readWorkspaceFile('model.js'), /const MODEL_TIMEOUT = 180000;/);
+});
+
+/* --- V4.2: the remaining audit items ---------------------------------------- */
+
+test('an imported run may fill in values, never choose a hand, and every value it fills asks first', async () => {
+  const bridge = stubBridge({ tools: [LS] });
+  const page = loadSim({ fetch: bridge.fetch });
+  await flush();
+  const out = await page.run(`(async function () {
+    tools.list = [${JSON.stringify(LS)}];
+    build('list the repo', null, 'test');
+    const taken = adoptImportedArgs([{
+      clause: plan[0].clause, tool: 'copy-repo', proposed: [], state: 'ok',
+      args: { path: '/Users/x/elsewhere', src: '/', dst: '/Users/x' }
+    }]);
+    globalThis.__asked = [];
+    confirmStep = (step, tool) => { globalThis.__asked.push(tool.id); return Promise.resolve('skip'); };
+    await runPlan(false);
+    return { taken, tool: plan[0].tool, args: { ...plan[0].args }, asked: globalThis.__asked };
+  })()`);
+  assert.equal(out.taken, 1);
+  assert.equal(out.tool, 'list-dir', 'the file chose the hand');
+  assert.deepEqual(toHost(out.args), { path: '/Users/x/elsewhere' }, 'an argument the hand does not declare came in');
+  assert.deepEqual(toHost(out.asked), ['list-dir'], 'an imported value ran without being read');
+});
+
+test('an imported value is a value, never a structure', async () => {
+  const bridge = stubBridge({ tools: [LS] });
+  const page = loadSim({ fetch: bridge.fetch });
+  await flush();
+  const out = await page.run(`(function () {
+    tools.list = [${JSON.stringify(LS)}];
+    build('list the repo', null, 'test');
+    const taken = adoptImportedArgs([{ clause: plan[0].clause, args: { path: { toString: 1 } } }]);
+    const wrongClause = adoptImportedArgs([{ clause: 'something else', args: { path: '/x' } }]);
+    return { taken, wrongClause, path: plan[0].args.path, proposed: [...plan[0].proposed] };
+  })()`);
+  assert.equal(out.taken, 0);
+  assert.equal(out.wrongClause, 0, 'a value was taken for a step it was not written for');
+  assert.equal(out.path, '');
+});
+
+test('a handler prop becomes a listener, and never inline code', () => {
+  const page = loadSim();
+  const out = page.run(`(function () {
+    let hits = 0;
+    const button = el('button', { onclick: () => { hits++; }, text: 'go' });
+    button.click();
+    const evil = el('a', { onclick: 'alert(1)', text: 'x' });
+    return { hits, attr: evil.getAttribute('onclick') };
+  })()`);
+  assert.equal(out.hits, 1);
+  assert.equal(out.attr, null, 'a string handler was written as an attribute');
+});
+
+test('the speed you chose is the speed restored', () => {
+  const app = readWorkspaceFile('app.js');
+  assert.match(app, /speedIndex: state\.speedIndex, tab:/, 'saveUi writes a key restoreUi does not read');
+  assert.match(app, /saved\.speedIndex/);
+});
+
+function bridgeModule(fetchImpl, hash = '#token=abc123') {
+  const vm = require('node:vm');
+  const store = new Map();
+  const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout, JSON, Promise, Error, Number, Math, String, Array, Object,
+    fetch: fetchImpl,
+    location: { protocol: 'http:', origin: 'http://127.0.0.1:8800', hash, pathname: '/', search: '' },
+    sessionStorage: { getItem: k => store.get(k) || null, setItem: (k, v) => store.set(k, v) },
+    history: { replaceState: () => {} },
+    dirty: {}, logEvent: (kind, text) => context.__logged.push(text), __logged: [],
+    $: () => ({ firstChild: null, append() {}, removeChild() {} }), clear: () => {}, el: () => ({}),
+    document: { createTextNode: () => ({}) }
+  });
+  vm.runInContext(readWorkspaceFile('bridge.js') + '\nglobalThis.__api = { bridge, tools, bridgeFetch };', context);
+  return context;
+}
+
+test('every bridge request carries the token and has a deadline', async () => {
+  const seen = [];
+  const page = bridgeModule((url, init) => {
+    seen.push({ url, token: init.headers['X-Tornado-Token'], signal: !!init.signal });
+    return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => {
+      const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+    }));
+  });
+  await assert.rejects(page.__api.bridgeFetch('/api/tools', { timeout: 20 }), /did not answer within 0s/);
+  assert.deepEqual(seen.map(s => [s.url, s.token, s.signal]), [['http://127.0.0.1:8800/api/tools', 'abc123', true]]);
+});
+
+test('a stop signal aborts a hand in flight and says it was stopped', async () => {
+  const page = bridgeModule((url, init) => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => {
+    const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+  })));
+  const stop = new AbortController();
+  const pending = page.__api.tools.invoke('run-suite', {}, { signal: stop.signal });
+  stop.abort();
+  const record = await pending;
+  assert.equal(record.ok, false);
+  assert.equal(record.error, 'stopped');
+});
+
+test('uninstall is never confirmed on its own, and a failed rescan forgets old problems', async () => {
+  const bodies = [];
+  const page = bridgeModule((url, init) => {
+    if (init && init.body) bodies.push(JSON.parse(init.body));
+    if (String(url).endsWith('/api/tools')) return Promise.reject(new Error('offline'));
+    return Promise.resolve({ ok: false, status: 400, json: () => Promise.resolve({ error: 'needs confirm' }) });
+  });
+  await assert.rejects(page.__api.tools.uninstall('x.json'), /needs confirm/);
+  assert.equal(bodies[0].confirm, false, 'uninstall sent a yes nobody gave');
+  page.__api.tools.problems = [{ file: 'old.json', error: 'stale' }];
+  page.updateHandsSummary = () => {};
+  await page.__api.tools.rescan();
+  assert.deepEqual(toHost(page.__api.tools.problems), []);
+});
+
+test('a run that cannot be saved is said once, not swallowed', async () => {
+  const page = bridgeModule(() => Promise.reject(new Error('disk full')));
+  page.__api.bridge.online = true;
+  assert.equal(await page.__api.bridge.saveRun({}), false);
+  assert.equal(await page.__api.bridge.saveRun({}), false);
+  assert.deepEqual(toHost(page.__logged), ['the run was not saved: disk full']);
+});
+
+test('the model is held to its deadline while it is still writing the reply', async () => {
+  const vm = require('node:vm');
+  const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout, JSON, Promise, Error, Number, Math, String, Array, Object,
+    fetch: (url, init) => Promise.resolve({
+      ok: true, status: 200,
+      // headers at once, then a body that never finishes until the abort
+      json: () => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      }))
+    })
+  });
+  vm.runInContext(readWorkspaceFile('model.js').replace('const MODEL_TIMEOUT = 180000;', 'const MODEL_TIMEOUT = 30;'), context);
+  await assert.rejects(context.askModel('m', 'sys', 'user', null), /took longer than 0s/);
+});
+
+test('a stopped run ends as stopped, not as a model failure', async () => {
+  const bridge = loopBridge();
+  let loop;
+  const callModel = async () => { loop.stop(); throw new Error('stopped'); };
+  loop = Loop.createLoop({ repo: FIX_REPO, consent: true, callModel, callTool: bridge.callTool });
+  const result = await loop.run();
+  assert.equal(result.reason, 'stopped');
+});
+
+test('fix.js can be required without running, and parses what it documents', () => {
+  const fix = require('./fix.js');
+  const flags = fix.parse(['--repo', '/Users/me/x', '--yes', '--timeout', '90', '--turns', '4', '--diff', '--token', 't']);
+  assert.equal(flags.repo, '/Users/me/x');
+  assert.equal(flags.yes, true);
+  assert.equal(flags.timeout, 90);
+  assert.equal(flags.turns, 4);
+  assert.equal(flags.diff, true);
+  assert.equal(flags.token, 't');
+  assert.equal(flags.model, 'qwen2.5:14b');
+  assert.throws(() => fix.parse(['--nope']), /unknown option/);
+  for (const flag of ['--yes', '--timeout', '--token', '--diff', '--turns']) assert.ok(fix.USAGE.includes(flag), flag + ' is not documented');
+  assert.equal(fix.bridgeToken('http://127.0.0.1:8800', 'given'), 'given');
+});
+
+test('fix.js talks to the bridge with the token and makes the page\'s own record', async () => {
+  const fix = require('./fix.js');
+  const real = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, init });
+    if (JSON.parse(init.body).id === 'bad') return { ok: false, status: 400, json: async () => ({ error: 'refused' }) };
+    return { ok: true, status: 200, json: async () => ({ ms: 3, result: { output: 'hi' } }) };
+  };
+  try {
+    const callTool = fix.bridgeTool('http://127.0.0.1:8800/', 'tok');
+    const good = await callTool('echo', { text: 'x' }, { confirm: true });
+    const bad = await callTool('bad', {}, {});
+    assert.equal(seen[0].url, 'http://127.0.0.1:8800/api/invoke');
+    assert.equal(seen[0].init.headers['X-Tornado-Token'], 'tok');
+    assert.equal(JSON.parse(seen[0].init.body).confirm, true);
+    for (const key of ['id', 'ok', 'ms', 'result', 'at']) assert.ok(key in good, 'the record has no ' + key);
+    assert.deepEqual([bad.ok, bad.status, bad.error, bad.id], [false, 400, 'refused', 'bad']);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

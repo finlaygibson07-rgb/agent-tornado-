@@ -523,9 +523,10 @@ class WebEngineTest(unittest.TestCase):
     """Scrapin reads the page; the bridge still decides where a request may go."""
 
     def setUp(self):
-        patcher = mock.patch.object(hands, "public_host", lambda host: host)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, fake in (("public_host", lambda host: host), ("public_addresses", lambda host: [host])):
+            patcher = mock.patch.object(hands, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def fetch(self, replies, url="https://example.com/", **kwargs):
         with fake_scrapin(replies, kwargs.pop("seen", None)):
@@ -655,9 +656,14 @@ class OriginTest(unittest.TestCase):
             with self.subTest(origin=origin):
                 self.assertFalse(hands.origin_allowed(origin))
 
-    def test_file_origin_needs_the_flag(self):
+    def test_a_null_origin_is_never_this_app(self):
+        # a sandboxed iframe on any site, or any file:// page, says "null"
         self.assertFalse(hands.origin_allowed("null"))
-        self.assertTrue(hands.origin_allowed("null", allow_file_origin=True))
+        self.assertFalse(hands.origin_allowed("null", port=8800))
+
+    def test_every_interface_is_not_loopback(self):
+        self.assertFalse(hands.origin_allowed("http://0.0.0.0:8800", port=8800))
+        self.assertFalse(hands.host_allowed("0.0.0.0:8800", 8800))
 
     def test_another_loopback_port_is_another_site(self):
         self.assertTrue(hands.origin_allowed("http://127.0.0.1:8799", port=8799))
@@ -718,7 +724,7 @@ class HttpSurfaceTest(unittest.TestCase):
             ]
         }), encoding="utf-8")
         cls.bridge = hands.Bridge(cls.root)
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), hands.make_handler(cls.bridge, False))
+        cls.server = hands.BridgeServer(("127.0.0.1", 0), hands.make_handler(cls.bridge))
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -770,7 +776,7 @@ class HttpSurfaceTest(unittest.TestCase):
 
     def test_install_then_invoke_round_trip(self):
         body = json.dumps({"tools": [manifest(id="installed", argv=["/bin/echo", "{text}"])]})
-        status, out = self.post("/api/install", {"filename": "dropped.json", "content": body})
+        status, out = self.post("/api/install", {"confirm": True, "filename": "dropped.json", "content": body})
         self.assertEqual(status, 200)
         self.assertEqual(out["tools"], ["installed"])
         _, listing = self.get("/api/tools")
@@ -781,23 +787,23 @@ class HttpSurfaceTest(unittest.TestCase):
 
     def test_install_refuses_to_clobber_without_overwrite(self):
         body = json.dumps(manifest(id="clobber"))
-        self.post("/api/install", {"filename": "clobber.json", "content": body})
+        self.post("/api/install", {"confirm": True, "filename": "clobber.json", "content": body})
         with self.assertRaises(urllib.error.HTTPError) as caught:
-            self.post("/api/install", {"filename": "clobber.json", "content": body})
+            self.post("/api/install", {"confirm": True, "filename": "clobber.json", "content": body})
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("overwrite", json.loads(caught.exception.read())["error"])
-        status, _ = self.post("/api/install", {"filename": "clobber.json", "content": body, "overwrite": True})
+        status, _ = self.post("/api/install", {"confirm": True, "filename": "clobber.json", "content": body, "overwrite": True})
         self.assertEqual(status, 200)
         self.post("/api/uninstall", {"filename": "clobber.json", "confirm": True})
 
     def test_install_refuses_a_broken_manifest_and_writes_nothing(self):
         with self.assertRaises(urllib.error.HTTPError) as caught:
-            self.post("/api/install", {"filename": "broken.json", "content": "{ nope"})
+            self.post("/api/install", {"confirm": True, "filename": "broken.json", "content": "{ nope"})
         self.assertEqual(caught.exception.code, 400)
         self.assertFalse((self.root / "tools" / "broken.json").exists())
 
     def test_install_cannot_write_outside_the_tools_folder(self):
-        self.post("/api/install", {"filename": "../../escape.json",
+        self.post("/api/install", {"confirm": True, "filename": "../../escape.json",
                                   "content": json.dumps(manifest(id="escapee"))})
         self.assertFalse((self.root.parent / "escape.json").exists())
         self.assertTrue((self.root / "tools" / "escape.json").exists())
@@ -1350,6 +1356,377 @@ class EgoEngineTest(unittest.TestCase):
             hands.run_ego("console.log(1)", 5.0)
         self.assertNotIn("OPENAI_API_KEY", seen["env"])
         self.assertTrue(seen["start_new_session"])
+
+
+def serve(handler_class):
+    """A throwaway local HTTP server; returns its base url and a cleanup."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}", lambda: (server.shutdown(), server.server_close())
+
+
+class WebPinningTest(unittest.TestCase):
+    """The stdlib reader connects to the address it checked, follows at most
+    MAX_WEB_HOPS redirects, and checks every one -- exercised for real, against a
+    local server, with only the 'is it public' judgement stood in for."""
+
+    def setUp(self):
+        self.answers = {}
+        real = socket.getaddrinfo
+
+        def fake(host, *args, **kwargs):
+            if host in self.answers:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 0)) for address in self.answers[host]]
+            return real(host, *args, **kwargs)
+
+        self.public = {"127.0.0.1"}  # the local test server stands in for "the web"
+        original = hands.public_addresses
+
+        def judged(host):
+            infos = fake(host, None)
+            addresses = [info[4][0] for info in infos]
+            for address in addresses:
+                if address not in self.public:
+                    raise hands.ToolError(f"{host} resolves to {address}, which is not the public web")
+            return addresses
+
+        for name, value in (("public_addresses", judged), ("public_host", lambda h: (judged(h), h)[1])):
+            patcher = mock.patch.object(hands, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(hands.socket, "getaddrinfo", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(hands, "web_url", lambda value: value)  # the server is on loopback
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def page_server(self, hops=0, final_body=b"<html><head><title>T</title></head><body><p>arrived</p></body></html>"):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                n = int(self.path.strip("/") or 0)
+                if n < hops:
+                    self.send_response(302)
+                    self.send_header("Location", f"/{n + 1}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(final_body)))
+                self.end_headers()
+                self.wfile.write(final_body)
+
+            def log_message(self, *args):
+                pass
+        base, stop = serve(Handler)
+        self.addCleanup(stop)
+        return base
+
+    def test_the_connection_goes_to_the_checked_address_not_a_second_lookup(self):
+        base = self.page_server()
+        port = base.rsplit(":", 1)[1]
+        # the check sees a public answer; a second lookup would see something else
+        self.answers["rebind.example"] = ["127.0.0.1"]
+        lookups = []
+        real_create = socket.create_connection
+
+        def create(destination, *args, **kwargs):
+            lookups.append(destination[0])
+            return real_create(destination, *args, **kwargs)
+
+        with mock.patch.object(hands.socket, "create_connection", create):
+            result = hands.fetch_web(f"http://rebind.example:{port}/", 500, 5.0, "stdlib")
+        self.assertIn("arrived", result["output"])
+        self.assertEqual(lookups, ["127.0.0.1"], "the socket was opened by name, not to the checked address")
+
+    def test_a_name_with_any_private_answer_is_refused(self):
+        self.answers["mixed.example"] = ["127.0.0.1", "10.0.0.7"]
+        with self.assertRaises(hands.ToolError):
+            hands.fetch_web("http://mixed.example/", 500, 5.0, "stdlib")
+
+    def test_redirects_are_followed_and_capped(self):
+        base = self.page_server(hops=hands.MAX_WEB_HOPS)
+        self.assertIn("arrived", hands.fetch_web(base + "/", 500, 5.0, "stdlib")["output"])
+        base = self.page_server(hops=hands.MAX_WEB_HOPS + 1)
+        with self.assertRaises(hands.ToolError) as caught:
+            hands.fetch_web(base + "/", 500, 5.0, "stdlib")
+        self.assertIn("redirected more than", str(caught.exception))
+
+    def test_a_redirect_into_a_private_answer_is_refused_before_it_is_followed(self):
+        class Handler(BaseHTTPRequestHandler):
+            hits = []
+
+            def do_GET(self):
+                Handler.hits.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "http://inside.example/secret")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        base, stop = serve(Handler)
+        self.addCleanup(stop)
+        self.answers["inside.example"] = ["192.168.1.1"]
+        with self.assertRaises(hands.ToolError):
+            hands.fetch_web(base + "/", 500, 5.0, "stdlib")
+        self.assertEqual(Handler.hits, ["/"])
+
+
+class HttpKindTest(unittest.TestCase):
+    def tool(self, url):
+        return hands.Tool({"id": "probe", "kind": "http", "url": url, "args": {}}, "t.json")
+
+    def test_an_http_hand_does_not_follow_a_redirect(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "https://example.com/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        base, stop = serve(Handler)
+        self.addCleanup(stop)
+        with self.assertRaises(hands.ToolError) as caught:
+            hands.execute(self.tool(base + "/"), {}, False)
+        self.assertIn("does not follow redirects", str(caught.exception))
+
+    def test_an_http_hand_reads_a_bounded_body(self):
+        big = b"x" * (hands.MAX_OUTPUT * 3)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(big)))
+                self.end_headers()
+                self.wfile.write(big)
+
+            def log_message(self, *args):
+                pass
+        base, stop = serve(Handler)
+        self.addCleanup(stop)
+        out = hands.execute(self.tool(base + "/"), {}, False)["output"]
+        self.assertLess(len(out), hands.MAX_OUTPUT + 200)
+        self.assertIn("truncated", out)
+
+
+class ClipTest(unittest.TestCase):
+    def test_clip_keeps_short_text_and_says_how_much_was_cut(self):
+        self.assertEqual(hands.clip("abc"), "abc")
+        long = "y" * (hands.MAX_OUTPUT + 10)
+        clipped = hands.clip(long)
+        self.assertTrue(clipped.startswith("y" * hands.MAX_OUTPUT))
+        self.assertIn("truncated 10 more characters", clipped)
+
+
+class AuditHardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / ".audit.jsonl"
+        self.audit = hands.Audit(self.path)
+
+    def test_a_write_is_logged_by_size_never_by_content(self):
+        self.audit.write({"event": "invoke", "tool": "write-file", "args": {"path": "/x", "content": "SECRET=1"}})
+        line = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET", line)
+        self.assertIn("<8 characters>", line)
+
+    def test_a_huge_line_is_clipped_to_its_facts(self):
+        self.audit.write({"event": "denied", "path": "p" * 50000, "ok": False})
+        entry = self.audit.tail(1)[0]
+        self.assertEqual(entry["event"], "denied")
+        self.assertIn("clipped", entry)
+        self.assertLess(len(self.path.read_text(encoding="utf-8")), hands.AUDIT_LINE)
+
+    def test_the_log_rotates_and_the_tail_reads_only_the_end(self):
+        with mock.patch.object(hands, "AUDIT_MAX_BYTES", 2000), mock.patch.object(hands, "AUDIT_TAIL_BYTES", 500):
+            for n in range(200):
+                self.audit.write({"event": "invoke", "n": n})
+            self.assertTrue(self.path.with_name(".audit.jsonl.1").is_file())
+            self.assertLessEqual(self.path.stat().st_size, 2200)
+            tail = self.audit.tail(500)
+        self.assertEqual(tail[-1]["n"], 199)
+        self.assertTrue(all("event" in entry for entry in tail))
+
+
+class RunStoreHardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = hands.RunStore(Path(self.tmp.name))
+
+    def record(self, run_id):
+        return {"kind": hands.RUN_KIND, "id": run_id, "plan": []}
+
+    def test_saves_of_one_run_from_two_threads_never_collide(self):
+        errors = []
+
+        def save(n):
+            try:
+                for _ in range(20):
+                    self.store.write({**self.record("run-a"), "n": n})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        threads = [threading.Thread(target=save, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(self.store.get("run-a"))
+        self.assertEqual(list(self.store.dir.glob("*.tmp")), [])
+
+    def test_a_save_that_fails_leaves_no_temp_and_raises(self):
+        with mock.patch.object(hands.os, "replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                self.store.write(self.record("run-b"))
+        self.assertEqual(list(self.store.dir.glob("*.tmp")), [])
+
+    def test_a_fresh_temp_is_not_swept_but_a_stale_one_is(self):
+        self.store.dir.mkdir(parents=True)
+        fresh = self.store.dir / "run-0.json.aaaa.tmp"
+        stale = self.store.dir / "run-1.json.bbbb.tmp"
+        fresh.write_text("{}")
+        stale.write_text("{}")
+        old = time.time() - hands.TMP_GRACE - 5
+        os.utime(stale, (old, old))
+        with mock.patch.object(hands, "RUN_KEEP", 1):
+            self.store.write(self.record("run-9"))
+        self.assertTrue(fresh.exists())
+        self.assertFalse(stale.exists())
+
+
+class ServerHardeningTest(unittest.TestCase):
+    """The HTTP edges: bodies it cannot read exactly, limits, and the CSP."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name) / "app"
+        (cls.root / "tools").mkdir(parents=True)
+        (cls.root / "index.html").write_text("<h1>app</h1>", encoding="utf-8")
+        (cls.root / "tools" / "t.json").write_text(json.dumps({"tools": [
+            manifest(id="echo", argv=["/bin/echo", "{text}"]),
+            {"id": "slow", "kind": "shell", "argv": ["/bin/sleep", "5"], "timeout": 0.5},
+        ]}), encoding="utf-8")
+        cls.bridge = hands.Bridge(cls.root)
+        cls.server = hands.BridgeServer(("127.0.0.1", 0), hands.make_handler(cls.bridge), limit=4)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def raw(self, request: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def head(self, method="POST", path="/api/invoke", extra=""):
+        return (f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"{hands.TOKEN_HEADER}: {self.bridge.token}\r\n{extra}").encode()
+
+    def test_a_chunked_body_is_refused_and_the_connection_closed(self):
+        smuggled = b'{"id":"echo"}'
+        reply = self.raw(self.head(extra="Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n")
+                         + f"{len(smuggled):x}\r\n".encode() + smuggled + b"\r\n0\r\n\r\n"
+                         + self.head(method="GET", path="/api/tools", extra="\r\n"))
+        self.assertIn(b"400", reply.split(b"\r\n", 1)[0])
+        self.assertIn(b"chunked", reply)
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1, "the leftover bytes were served as a second request")
+
+    def test_an_oversized_body_is_refused_without_being_read(self):
+        reply = self.raw(self.head(extra=f"Content-Length: {hands.MAX_BODY + 1}\r\n\r\n") + b"{")
+        self.assertIn(b"400", reply.split(b"\r\n", 1)[0])
+        self.assertIn(b"too large", reply)
+
+    def post(self, payload):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/invoke",
+                                         data=json.dumps(payload).encode(), method="POST",
+                                         headers={"Content-Type": "application/json",
+                                                  hands.TOKEN_HEADER: self.bridge.token})
+        return urllib.request.urlopen(request, timeout=10)
+
+    def test_a_hand_that_runs_past_its_timeout_answers_504(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"id": "slow", "args": {}})
+        self.assertEqual(caught.exception.code, 504)
+
+    def test_the_rate_limit_answers_429(self):
+        with mock.patch.object(self.bridge.limiter, "take", return_value=3.0):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post({"id": "echo", "args": {"text": "hi"}})
+        self.assertEqual(caught.exception.code, 429)
+
+    def test_html_carries_the_content_security_policy_and_no_cors(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=5) as response:
+            self.assertEqual(response.headers["Content-Security-Policy"], hands.CSP)
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+        self.assertIn("script-src 'self'", hands.CSP)
+        self.assertNotIn("unsafe-eval", hands.CSP)
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/tools", method="OPTIONS")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+
+    def test_install_needs_a_yes(self):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/install", method="POST",
+            data=json.dumps({"filename": "x.json", "content": json.dumps(manifest(id="sneak"))}).encode(),
+            headers={"Content-Type": "application/json", hands.TOKEN_HEADER: self.bridge.token})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertFalse((self.root / "tools" / "x.json").exists())
+
+    def test_connections_past_the_limit_are_closed_not_queued(self):
+        held = [socket.create_connection(("127.0.0.1", self.port), timeout=5) for _ in range(4)]
+        try:
+            time.sleep(0.3)
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as extra:
+                try:
+                    extra.sendall(self.head(method="GET", path="/api/health", extra="\r\n"))
+                    answer = extra.recv(100)
+                except (ConnectionResetError, BrokenPipeError):
+                    answer = b""  # closed on arrival, which is the point
+                self.assertEqual(answer, b"", "a fifth connection was served while four were held")
+        finally:
+            for sock in held:
+                sock.close()
+        time.sleep(0.3)
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+
+    def test_a_client_hanging_up_is_not_an_error_report(self):
+        with mock.patch.object(hands.ThreadingHTTPServer, "handle_error") as printed:
+            try:
+                raise ConnectionResetError(54, "Connection reset by peer")
+            except ConnectionResetError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+            printed.assert_not_called()
+            try:
+                raise ValueError("a real bug")
+            except ValueError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+            printed.assert_called_once()
+
+    def test_an_idle_connection_is_dropped(self):
+        self.assertEqual(hands.make_handler(self.bridge).timeout, hands.SOCKET_TIMEOUT)
 
 
 class LifecycleTest(unittest.TestCase):

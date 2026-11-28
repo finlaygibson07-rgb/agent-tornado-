@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import http.client
 import html.parser
 import importlib.util
 import ipaddress
@@ -70,9 +71,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse
 
-VERSION = "4.1"
+VERSION = "4.2"
 
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+# 0.0.0.0 is "every interface", not this machine: a page or a manifest naming it
+# is not talking to loopback, so it is not on this list.
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 KINDS = {"shell", "file-read", "file-write", "http", "web-read", "copy-tree"}
 ARG_TYPES = {"string", "int", "number", "bool", "path"}
 
@@ -108,6 +111,31 @@ MAX_WEB_HOPS = 5
 
 RATE_TOKENS = 30
 RATE_WINDOW = 10.0
+
+# The HTTP server's own bounds. A connection that sends nothing for SOCKET_TIMEOUT
+# seconds is dropped, so a client trickling a request cannot hold a thread; at
+# most MAX_CONNECTIONS are served at once and the rest are closed on arrival.
+SOCKET_TIMEOUT = 30.0
+MAX_CONNECTIONS = 16
+
+# The audit log: one line is at most AUDIT_LINE characters, the file is rotated
+# to .audit.jsonl.1 past AUDIT_MAX_BYTES, and /api/log reads only the last
+# AUDIT_TAIL_BYTES of it.
+AUDIT_LINE = 4096
+AUDIT_MAX_BYTES = 1024 * 1024
+AUDIT_TAIL_BYTES = 256 * 1024
+
+# A save that is still being written is never swept: a .tmp younger than this
+# belongs to a save in flight, an older one to a save that was killed.
+TMP_GRACE = 60.0
+
+# The page's Content-Security-Policy, sent as a header with every HTML file and
+# repeated in index.html. Scripts come only from this bridge, never inline; the
+# page talks only to this bridge and to Ollama on loopback; nothing is framed,
+# posted elsewhere or loaded as a plugin.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:11434; "
+       "object-src 'none'; base-uri 'none'; form-action 'none'")
 
 # What a shell hand inherits from the bridge's environment, and nothing more.
 # A test suite is code from the repo being repaired -- and, in the loop, code
@@ -533,15 +561,22 @@ def execute(tool: Tool, args: dict, confirmed: bool, dry_run: bool = False) -> d
         return body
 
     if tool.kind == "http":
-        import urllib.request
-
         request = urllib.request.Request(steps["url"], headers=tool.headers, method=steps["method"])
         data = None
         if tool.method in ("POST", "PUT", "PATCH"):
             data = json.dumps(args.get("body", {})).encode("utf-8")
             request.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(request, data=data, timeout=steps["timeout"]) as response:  # noqa: S310
-            return {"status": response.status, "output": clip(response.read().decode("utf-8", "replace")), "plan": steps}
+        # The manifest pinned the host; a redirect would let the server pick a new
+        # one, so an http hand does not follow them at all.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
+        try:
+            with opener.open(request, data=data, timeout=steps["timeout"]) as response:  # noqa: S310
+                body = response.read(MAX_OUTPUT + 1)
+                return {"status": response.status, "output": clip(body.decode("utf-8", "replace")), "plan": steps}
+        except urllib.error.HTTPError as exc:
+            raise ToolError(f"{steps['url']} answered {exc.code} {exc.reason}")
+        except urllib.error.URLError as exc:
+            raise ToolError(f"could not reach {steps['url']}: {exc.reason}")
 
     raise ToolError(f"unsupported kind {tool.kind!r}")
 
@@ -617,7 +652,7 @@ def copy_tree(src: Path, dst: Path) -> str:
 def clip(text: str) -> str:
     if len(text) <= MAX_OUTPUT:
         return text
-    return text[:MAX_OUTPUT] + f"\n... truncated {len(text) - MAX_OUTPUT} more bytes"
+    return text[:MAX_OUTPUT] + f"\n... truncated {len(text) - MAX_OUTPUT} more characters"
 
 
 # --------------------------------------------------------------------------- #
@@ -744,6 +779,12 @@ def web_chars(value) -> int:
 
 
 def public_host(host: str) -> str:
+    """Resolve, and refuse anything that is not a public address. Returns the host."""
+    public_addresses(host)
+    return host
+
+
+def public_addresses(host: str) -> list:
     """Resolve, and refuse anything that is not a public address.
 
     Done at call time, so a dry run never touches the network, and done by name
@@ -755,6 +796,7 @@ def public_host(host: str) -> str:
         infos = socket.getaddrinfo(host, None)
     except OSError as exc:
         raise ToolError(f"could not resolve {host}: {exc}")
+    addresses = []
     for info in infos:
         address = str(info[4][0]).split("%")[0]
         try:
@@ -769,23 +811,70 @@ def public_host(host: str) -> str:
                 or ip.is_reserved or ip.is_multicast or ip.is_unspecified
                 or getattr(ip, "is_site_local", False)):
             raise ToolError(f"{host} resolves to {address}, which is not the public web")
-    return host
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise ToolError(f"{host} resolved to nothing")
+    return addresses
+
+
+def _pinned(connection_class):
+    """A connection class whose socket goes to the address that was checked.
+
+    Checking a name and then letting the connection look it up again leaves a
+    gap: a name with a zero TTL can answer a public address to the check and
+    127.0.0.1 to the connect. Here the name is resolved and judged once, and the
+    socket is opened to that address. TLS still verifies the certificate against
+    the host name, because only the socket's destination is replaced.
+    """
+    def make(host, **kwargs):
+        connection = connection_class(host, **kwargs)
+        address = public_addresses(connection.host)[0]
+
+        def connect(destination, *args, **more):
+            return socket.create_connection((address, destination[1]), *args, **more)
+
+        connection._create_connection = connect
+        return connection
+    return make
+
+
+class _PinnedHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_pinned(http.client.HTTPConnection), req)
+
+
+class _PinnedHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_pinned(http.client.HTTPSConnection), req, context=self._context)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ToolError(f"{req.full_url} redirected to {newurl[:120]}, and this hand does not follow redirects")
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
-    """Every hop is checked, not only the url that was asked for."""
+    """Every hop is checked, not only the url that was asked for -- by the same
+    rules as the first url, and at most MAX_WEB_HOPS of them."""
+
+    max_redirections = MAX_WEB_HOPS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parts = urlparse(newurl)
-        if parts.scheme not in ("http", "https"):
-            raise ToolError(f"a redirect to {parts.scheme or 'that'} is refused")
-        if parts.username or parts.password:
-            raise ToolError("a redirect carrying credentials is refused")
-        host = (parts.hostname or "").lower()
-        if not host or host in LOCAL_NAMES or host.endswith(".localhost"):
-            raise ToolError(f"a redirect to {host or 'nowhere'} is refused")
-        public_host(host)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        try:
+            checked = web_url(newurl)
+        except ToolError as exc:
+            raise ToolError(f"a redirect to {newurl[:120]} is refused: {exc}")
+        public_host((urlparse(checked).hostname or "").lower())
+        return super().redirect_request(req, fp, code, msg, headers, checked)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        hops = getattr(req, "redirect_dict", {})
+        if sum(hops.values()) >= MAX_WEB_HOPS or len(hops) >= MAX_WEB_HOPS:
+            raise ToolError(f"{req.full_url} redirected more than {MAX_WEB_HOPS} times")
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def scrapin_installed() -> bool:
@@ -899,9 +988,15 @@ def fetch_web_scrapin(url: str, max_chars: int, timeout: float) -> dict:
     ctype_header = _header_text(headers, "content-type")
     ctype = ctype_header.split(";")[0].strip().lower()
     charset = _charset_of(ctype_header)
-    body = bytes(getattr(page, "body", b"") or b"")[:MAX_WEB_BYTES]
+    raw = bytes(getattr(page, "body", b"") or b"")
+    oversized = len(raw) > MAX_WEB_BYTES
+    body = raw[:MAX_WEB_BYTES]
 
-    if ctype in ("", "text/html", "application/xhtml+xml"):
+    if ctype in ("", "text/html", "application/xhtml+xml") and oversized:
+        # Scrapin would parse the whole oversized page; the bounded text pass
+        # reads only the part this hand allows
+        title, text = html_to_text(body.decode(charset, "replace"))
+    elif ctype in ("", "text/html", "application/xhtml+xml"):
         try:
             heading = page.css("title::text").get()
         except Exception:
@@ -1080,7 +1175,10 @@ def fetch_web(url: str, max_chars: int, timeout: float, engine: str = "auto", eg
         "User-Agent": WEB_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8",
     })
-    opener = urllib.request.build_opener(_CheckedRedirects())
+    # pinned: every hop connects to the address its check approved, and no
+    # proxy from the environment stands between the check and the connection
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PinnedHTTP(),
+                                         _PinnedHTTPS(), _CheckedRedirects())
     try:
         with opener.open(request, timeout=timeout) as response:  # noqa: S310
             status = getattr(response, "status", 200)
@@ -1146,26 +1244,50 @@ class RateLimiter:
             return 0.0
 
 
+def redact(entry: dict) -> dict:
+    """An audit entry with the bulk taken out: a write's content is recorded by
+    its size, never its text -- the log is about what ran, and the content may be
+    anything the model wrote, secrets included."""
+    args = entry.get("args")
+    if isinstance(args, dict) and "content" in args:
+        args = dict(args)
+        args["content"] = f"<{len(str(args['content']))} characters>"
+        return {**entry, "args": args}
+    return entry
+
+
 class Audit:
     def __init__(self, path: Path):
         self.path = path
         self.lock = threading.Lock()
 
     def write(self, entry: dict) -> None:
-        entry = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), **entry}
+        entry = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), **redact(entry)}
         line = json.dumps(entry, ensure_ascii=False)
+        if len(line) > AUDIT_LINE:
+            # a line is a record of what happened, not a copy of what was sent
+            line = json.dumps({key: entry[key] for key in ("ts", "event", "tool", "ok") if key in entry}
+                              | {"clipped": len(line)}, ensure_ascii=False)
         with self.lock:
             try:
+                if self.path.is_file() and self.path.stat().st_size > AUDIT_MAX_BYTES:
+                    os.replace(self.path, self.path.with_name(self.path.name + ".1"))
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
-            except OSError:
-                pass  # an unwritable log must never take the bridge down
+            except OSError as exc:
+                # an unwritable log must never take the bridge down, but it is said
+                sys.stderr.write(f"[hands] audit log not written: {exc}\n")
 
     def tail(self, limit: int = 50) -> list:
         if not self.path.is_file():
             return []
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+            with self.path.open("rb") as handle:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - AUDIT_TAIL_BYTES))
+                lines = handle.read().decode("utf-8", "replace").splitlines()
+            if size > AUDIT_TAIL_BYTES:
+                lines = lines[1:]  # the first line was cut in half by the seek
         except OSError:
             return []
         out = []
@@ -1243,10 +1365,22 @@ class RunStore:
 
     def write(self, record: dict) -> Path:
         path = self.path_for(record.get("id"))
-        temp = path.with_name(path.name + ".tmp")
+        # a temp file of its own per save, so two saves of one run cannot write
+        # into the same .tmp, and flushed to disk before it replaces the record
+        temp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
         self.dir.mkdir(parents=True, exist_ok=True)
-        temp.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(temp, path)
+        try:
+            with temp.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+        except OSError:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            raise
         self._prune(keep=path)
         return path
 
@@ -1304,6 +1438,8 @@ class RunStore:
         entries = []
         try:
             for path in self.dir.glob("*.json*"):
+                if path.name.endswith(".tmp") and time.time() - path.stat().st_mtime < TMP_GRACE:
+                    continue  # another save of a run, still being written
                 name = path.name[: -len(".tmp")] if path.name.endswith(".tmp") else path.name
                 # `<id>.json` and `<id>.json.tmp` are the same run, so they sort
                 # together and a `.tmp` left by a killed save is swept too.
@@ -1343,7 +1479,7 @@ def _load_record(path: Path):
 # --------------------------------------------------------------------------- #
 
 
-def origin_allowed(origin, allow_file_origin: bool = False, port: int | None = None) -> bool:
+def origin_allowed(origin, port: int | None = None) -> bool:
     """Only this app, or a non-browser caller, may drive the bridge.
 
     A browser always sends Origin on a cross-origin request, so a missing header
@@ -1353,8 +1489,9 @@ def origin_allowed(origin, allow_file_origin: bool = False, port: int | None = N
     """
     if origin is None:
         return True
+    # "null" is a sandboxed iframe on any site, or any file:// page: never this app
     if origin == "null":
-        return allow_file_origin
+        return False
     try:
         parsed = urlparse(origin)
         host = (parsed.hostname or "").lower()
@@ -1429,22 +1566,50 @@ class Bridge:
         return tool
 
 
-def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False):
+class BridgeServer(ThreadingHTTPServer):
+    """A threading server that serves at most MAX_CONNECTIONS at once."""
+
+    daemon_threads = True
+
+    def __init__(self, address, handler, limit: int = MAX_CONNECTIONS):
+        super().__init__(address, handler)
+        self.slots = threading.BoundedSemaphore(limit)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)  # busy: close it rather than queue it
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        # a client hanging up, or going quiet past SOCKET_TIMEOUT, is ordinary
+        # traffic for a local app; anything else is still printed
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_handler(bridge: Bridge, verbose: bool = False):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"agent-tornado-hands/{VERSION}"
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT
 
         # ---- helpers ---------------------------------------------------- #
 
         def log_message(self, fmt, *args):
             if verbose:
                 sys.stderr.write(f"[hands] {self.address_string()} {fmt % args}\n")
-
-        def _cors(self):
-            if allow_file_origin:
-                self.send_header("Access-Control-Allow-Origin", "null")
-                self.send_header("Access-Control-Allow-Headers", f"Content-Type, {TOKEN_HEADER}")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
         def _send(self, status: int, body, content_type="application/json; charset=utf-8"):
             bridge.note_browser(self.headers.get("User-Agent", ""))
@@ -1455,7 +1620,8 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self._cors()
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy", CSP)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1466,7 +1632,7 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
             origin = self.headers.get("Origin")
             host = self.headers.get("Host")
             port = self.server.server_address[1]
-            if not (origin_allowed(origin, allow_file_origin, port) and host_allowed(host, port)):
+            if not (origin_allowed(origin, port) and host_allowed(host, port)):
                 bridge.audit.write({"event": "denied", "origin": str(origin)[:200],
                                     "host": str(host)[:200], "path": self.path[:200]})
                 self._fail(403, "This bridge only answers the app it is serving.")
@@ -1486,13 +1652,20 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
             return False
 
         def _body(self) -> dict:
+            # Any body this cannot read exactly is a reason to end the connection:
+            # left in the socket, its bytes would be read as the next request.
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                raise ToolError("a chunked body is not accepted -- send Content-Length")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
+                self.close_connection = True
                 raise ToolError("bad Content-Length")
             if length <= 0:
                 return {}
             if length > MAX_BODY:
+                self.close_connection = True
                 raise ToolError("request body too large")
             raw = self.rfile.read(length)
             try:
@@ -1506,8 +1679,8 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
         # ---- routes ----------------------------------------------------- #
 
         def do_OPTIONS(self):  # noqa: N802
+            # no CORS at all: the app is same-origin, and nothing else is welcome
             self.send_response(204)
-            self._cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -1570,6 +1743,10 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
 
             if route == "/api/install":
                 try:
+                    # a manifest can run any program it names, so it is installed
+                    # only once a person has read what it runs and said yes
+                    if not payload.get("confirm"):
+                        raise ToolError("installing a manifest needs confirm: true")
                     name = safe_manifest_name(payload.get("filename", ""))
                     contents = payload.get("content")
                     if not isinstance(contents, str) or not contents.strip():
@@ -1612,6 +1789,8 @@ def make_handler(bridge: Bridge, allow_file_origin: bool, verbose: bool = False)
                     path = bridge.runs.write(record)
                 except ToolError as exc:
                     return self._fail(400, str(exc))
+                except OSError as exc:
+                    return self._fail(500, f"the run could not be saved: {exc.strerror or exc}")
                 # Only a finished run is worth a line: this route is called on every
                 # step transition, and the audit log is the record of what the
                 # machine did, not of how often the page said hello.
@@ -2112,7 +2291,9 @@ def stop(root: Path, port: int, timeout: float = 8.0) -> int:
             os.kill(target, signal.SIGKILL)
         except OSError:
             pass
-        wait_for_health(port, 3.0)
+        settle = time.monotonic() + 3.0
+        while time.monotonic() < settle and alive(target):
+            time.sleep(0.1)
 
     clear_record(record_file)
     print(f"agent tornado stopped (pid {target}).")
@@ -2155,7 +2336,6 @@ def check(root: Path) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="hands.py", description="agent tornado local bridge")
-    parser.add_argument("--host", default="127.0.0.1", help="loopback only unless you know why")
     parser.add_argument("--port", type=int, default=8800)
     parser.add_argument("--root", default=str(SELF_SCRIPT.parent), help="the app folder to serve")
     parser.add_argument("--start", action="store_true",
@@ -2166,8 +2346,6 @@ def main(argv=None) -> int:
                         help="open the app in its own window (a plain browser elsewhere)")
     parser.add_argument("--check", action="store_true", help="validate manifests and exit")
     parser.add_argument("--dry-run", action="store_true", help="plan tool calls but never execute them")
-    parser.add_argument("--allow-file-origin", action="store_true",
-                        help="also accept Origin: null, so a file:// page can call the bridge")
     parser.add_argument("--verbose", action="store_true", help="log every request (off by default)")
     args = parser.parse_args(argv)
 
@@ -2181,14 +2359,11 @@ def main(argv=None) -> int:
     if args.start:
         return start(root, args.port, args.open)
 
-    if Path(args.host).name not in ("127.0.0.1", "localhost", "::1"):
-        print(f"refusing to bind {args.host}: this bridge executes commands.", file=sys.stderr)
-        return 2
-
     bridge = Bridge(root, dry_run=args.dry_run)
-    handler = make_handler(bridge, args.allow_file_origin, verbose=args.verbose)
+    handler = make_handler(bridge, verbose=args.verbose)
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+        # loopback, always: this bridge executes commands
+        server = BridgeServer(("127.0.0.1", args.port), handler)
     except OSError as exc:
         owner = port_owner(args.port)
         print(f"port {args.port} is not usable: {exc}", file=sys.stderr)

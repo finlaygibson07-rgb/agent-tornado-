@@ -130,8 +130,9 @@ being the bridge, and none of them is ever signalled. Nothing but the bridge die
 Working on the app itself:
 
 ```sh
-node --test tornado-behavior.test.js   # 110 tests, most of which run the real sim
-python3 -m unittest test_hands         # 111 tests, the bridge and its lifecycle
+npm test                               # both suites: 133 JavaScript, 179 Python
+node --test tornado-behavior.test.js   # the page, the sim, the loop (most run the real sim)
+python3 -m unittest test_hands         # the bridge, its refusals and its lifecycle
 node measure.js                        # regenerate the measured tables below (~1 min)
 node measure.js --quick                # skip the long horizons (~20s)
 ```
@@ -379,6 +380,16 @@ outputs would not fit in one request to the bridge.
   server on `localhost` is another site.
 - **The `Host` header must name this bridge.** A same-origin GET carries no Origin, so
   without this a DNS-rebinding page could read the run record and the tool list.
+  `Origin: null` (a sandboxed iframe, a `file://` page) is never accepted, `0.0.0.0` is
+  not loopback, and there are no CORS headers at all.
+- **Every `/api` call but health needs the bridge's token**, which only the window
+  `launch.command` opens and `fix.js` (reading `.run/`) have.
+- **The page runs no inline code.** All of its script is in files the bridge serves,
+  and a Content-Security-Policy (header and meta) allows scripts from the bridge only
+  and connections only to the bridge and to Ollama on loopback.
+- **The server has limits of its own:** a connection idle for 30s is dropped, at most
+  16 are served at once, and a body that is chunked, has no length or is over 256 KB
+  is refused and its connection closed, so its bytes are never read as a request.
 - Can only run tools that exist as manifests on disk. There is no endpoint that takes
   a command.
 - `argv` comes from the manifest, not the request, and no shell is involved.
@@ -387,7 +398,10 @@ outputs would not fit in one request to the bridge.
 - No argument can become an option: a value starting with `-` is refused unless the
   manifest put a literal `--` before it.
 - Destructive tools must declare `confirm: true` and every call must carry a yes, which
-  the app only sends when you gave one.
+  the app only sends when you gave one. Installing a manifest needs a yes too, given in
+  a dialog that lists what each tool in it runs; so does removing one.
+- A run file you import may fill in argument values, but never chooses a hand, and
+  every value it fills in is treated as the model's: the plan asks before running it.
 - An `http` hand stays on loopback unless its manifest says `allowRemote`. A
   **`web-read` hand always reaches the internet**, so it must say `allowRemote` even to
   load, and then it is held to four rules: **http(s) only** (no `file:`, `data:`,
@@ -399,11 +413,17 @@ outputs would not fit in one request to the bridge.
   the bridge makes each hop only after that hop's url has passed every rule. The name is also resolved at
   call time and refused by address, so a hostname that resolves to a router or a cloud
   metadata endpoint never gets a request. It reads at most 2 MB, returns text rather
-  than a download, sends no cookies and carries no credentials. There is a residual
-  race — the address is checked by name, then connected by name — which is accepted
-  here because this bridge answers only this machine's own page; it is written down so
-  nobody has to rediscover it.
-- Everything is append-only logged to `tools/.audit.jsonl`, including refusals.
+  than a download, sends no cookies and carries no credentials. **The standard-library
+  reader connects to the address it checked** (TLS still verified against the name), so
+  a name that answers one address to the check and another to the connect gets
+  nowhere; it follows at most 5 redirects, each checked the same way. Scrapin and ego
+  make their own connections, so for them that race remains: Scrapin re-checks every
+  hop before it is made, and ego blocks private ranges inside the browser and checks
+  where the page finally landed before returning a word of it.
+- An `http` hand never follows a redirect, and reads at most 64 KB.
+- Everything is logged to `tools/.audit.jsonl`, including refusals. A write's content
+  is recorded by its size, never its text; a line is at most 4 KB; past 1 MB the log
+  rolls over to `.audit.jsonl.1`.
 - A token bucket caps invocations per window, so a runaway loop cannot hammer the
   machine while you are asleep.
 
@@ -673,7 +693,9 @@ Several tests fail if any of that erodes back.
 | `loop.js` | the repair loop: the model in the loop, the turn and write bounds, the confinement to the scratch copy, and the delta. No DOM, no clock, no network of its own — `callModel` and `callTool` are handed in. |
 | `fix.js` | the same loop from a terminal, with no window open. Exit 0 when the suite ends green. |
 | `panels.js` | the panes and the transcript: task, crew, hands, log, fix, and the tab switch. |
-| `index.html` | markup, the shell and the wiring: state, the crew's seam to the model, the hud, the keyboard, the palette, boot. No build step, no dependencies. |
+| `index.html` | markup and the shell, and the Content-Security-Policy. No inline script, no build step, no dependencies. |
+| `app.js` | the page's wiring: state, the crew's seam to the model, the hud, the keyboard, the palette, the fix tab, boot. |
+| `package.json` | `npm test` runs both suites. No dependencies. |
 | `hands.py` | the bridge: serves the app, runs tools from `tools/`, keeps the audit log, and holds the saved run. |
 | `tools/` | where hands live. Drop a `.json` here (or onto the app). `fix.json` holds the repair loop's hands; `web.json` holds the one that reads a web page. |
 | `agent tornado.app` | double-click: start if needed, open the app chromeless, exit. No Terminal. |
@@ -682,8 +704,8 @@ Several tests fail if any of that erodes back.
 | `.run/` | runtime state: the pid record and the bridge's log. Safe to delete. |
 | `runs/` | one record per run: every step's state and output, and the file you export. The newest twenty are kept. Safe to delete. |
 | `sim-harness.js` | the headless loaders: `loadTornado()` runs the module with no DOM; `loadSim()` builds a real DOM from the shipped markup for the page tests. |
-| `tornado-behavior.test.js` | 110 tests: the brief's grammar, the module split, emergent behaviour, durable runs, per-run records and resume, the repair loop's bounds and confinement and its one web call, navigation, the keyboard, the aura audit, and regression guards. |
-| `test_hands.py` | 111 tests for the bridge, including its refusals, the run store and the launcher's lifecycle. |
+| `tornado-behavior.test.js` | 133 tests: the brief's grammar, the module split, emergent behaviour, durable runs, per-run records and resume, the repair loop's bounds and confinement and its one web call, navigation, the keyboard, the aura audit, and regression guards. |
+| `test_hands.py` | 179 tests for the bridge, including its refusals, pinned connections, the HTTP edges, the audit log, the run store and the launcher's lifecycle. |
 | `measure.js` | regenerates every number above, plus the cap sweep, straight from the module. |
 | `README.md` | this manual. |
 
@@ -726,7 +748,7 @@ sweep can move one constant.
 
 Verified by running it, not by reading it:
 
-- **266/266 tests pass** — 119 JavaScript, 147 Python, the Python suite under all three
+- **312/312 tests pass** (V4.2) — 133 JavaScript, 179 Python, the Python suite under all three
   invocation styles (`-m unittest test_hands`, `-m unittest`, and `python3 test_hands.py`).
 - **The repair loop ran against the real bridge and the real hands**, taking
   `../fixtures/broken` from red to green: `make-work-dir` → `copy-repo` → `work-list` →
@@ -826,8 +848,9 @@ Not verified, stated plainly:
   epochs at 12×; nothing suggests the renderer cares, but I have not sat through 18,000
   epochs on screen.
 - The layout was measured in this Chromium build only. Safari and Firefox were not tested.
-- Ollama's 30-second abort path was never exercised — the local model answered well
-  inside the timeout, so the "timed out · built locally" branch is untested.
+- Ollama's timeout was hit for real once (V4.1: a 30s limit aborted a live repair run),
+  which is why the limit is now three minutes; the "timed out · built locally" branch of
+  a build is covered by tests, not by a live timeout.
 - Dragging a real `.json` file onto the drop zone was exercised through the code path
   (a stubbed `DataTransfer`), not with a real OS drag.
 - The fitness economy is still mostly simulated arithmetic. Executed hands now feed their

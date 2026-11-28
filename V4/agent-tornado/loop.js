@@ -436,7 +436,7 @@
       while (!state.done && !state.stopped && state.asks < maxTurns) {
         state.asks += 1;
         const asked = await ask();
-        if (asked.error) { finish('the model failed: ' + asked.error); break; }
+        if (asked.error) { finish(state.stopped ? 'stopped' : 'the model failed: ' + asked.error); break; }
         if (!asked.calls.length) { finish('the model stopped calling tools' + (asked.content ? ': ' + asked.content.slice(0, 200) : '')); break; }
         for (const [index, call] of asked.calls.entries()) {
           if (state.done || state.stopped) break;

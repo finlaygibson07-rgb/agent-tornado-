@@ -42,15 +42,50 @@ const BRIDGE_TOKEN = (function () {
   }
 })();
 
-/* Every request to the bridge, with the token. The one place a header is added,
-   so no route can be called without it by accident. */
-function bridgeFetch(path, init = {}) {
-  const headers = Object.assign({}, init.headers, BRIDGE_TOKEN ? { 'X-Tornado-Token': BRIDGE_TOKEN } : {});
-  return fetch(`${bridge.base}${path}`, Object.assign({}, init, { headers }));
+/* How long a request to the bridge may take before it is given up on. A hand's
+   own call gets its manifest timeout on top, because the bridge holds the
+   request open while the hand runs. */
+const BRIDGE_TIMEOUT = 15000;
+
+/* Every request to the bridge, with the token and a deadline. The one place a
+   header is added, so no route can be called without it by accident, and the
+   one place a request is bounded, so a wedged bridge cannot stall a run forever.
+   `init.signal` (a Stop button) aborts it too. */
+async function bridgeFetch(path, init = {}) {
+  const { timeout = BRIDGE_TIMEOUT, signal, ...rest } = init;
+  const headers = Object.assign({}, rest.headers, BRIDGE_TOKEN ? { 'X-Tornado-Token': BRIDGE_TOKEN } : {});
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const forward = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', forward, { once: true });
+  }
+  try {
+    return await fetch(`${bridge.base}${path}`, Object.assign({}, rest, { headers, signal: controller.signal }));
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error(signal && signal.aborted ? 'stopped' : `the bridge did not answer within ${Math.round(timeout / 1000)}s`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', forward);
+  }
+}
+
+/* A failure that is not worth stopping for is still worth saying. It is said
+   once per kind of failure, and only while the bridge was meant to be up: an
+   offline bridge is already shown as offline, and need not be said every 15s. */
+function noteBridgeFailure(what, error) {
+  const message = `${what}: ${(error && error.message) || error}`;
+  if (!bridge.online || bridge.lastFailure === message) return;
+  bridge.lastFailure = message;
+  if (typeof logEvent === 'function') logEvent('error', message);
 }
 
 const bridge = {
-  base: BRIDGE_BASE, online: false, locked: false, dir: '', dryRun: false, checked: 0,
+  base: BRIDGE_BASE, online: false, locked: false, dir: '', dryRun: false, checked: 0, lastFailure: '',
 
   /* The saved run: the plan's step state, kept on disk so a killed window does
      not lose the task. Reading is best-effort -- no bridge, no saved run, and the
@@ -64,6 +99,7 @@ const bridge = {
       const body = await response.json();
       return body.record || null;
     } catch (error) {
+      noteBridgeFailure('the saved run could not be read', error);
       return null;
     }
   },
@@ -77,6 +113,7 @@ const bridge = {
       const body = await response.json();
       return Array.isArray(body.runs) ? body.runs : [];
     } catch (error) {
+      noteBridgeFailure('the saved runs could not be listed', error);
       return [];
     }
   },
@@ -87,8 +124,10 @@ const bridge = {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ record })
       });
+      if (!response.ok) noteBridgeFailure('the run was not saved', new Error('HTTP ' + response.status));
       return response.ok;
     } catch (error) {
+      noteBridgeFailure('the run was not saved', error);
       return false;
     }
   }
@@ -118,6 +157,7 @@ const tools = {
       return true;
     } catch (error) {
       this.list = [];
+      this.problems = [];  // problems with tools that are no longer listed are not news
       bridge.online = false;
       dirty.tools = true;
       updateHandsSummary();
@@ -127,10 +167,13 @@ const tools = {
 
   async invoke(id, args, options = {}) {
     const started = Date.now();
+    const tool = this.get(id);
     let record;
     let status;
     try {
       const response = await bridgeFetch('/api/invoke', {
+        timeout: BRIDGE_TIMEOUT + (tool && tool.timeout ? tool.timeout * 1000 : 0),
+        signal: options.signal,
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, args, confirm: !!options.confirm, dryRun: !!options.dryRun })
       });
@@ -152,10 +195,12 @@ const tools = {
     return record;
   },
 
-  async install(filename, content, overwrite) {
+  /* `confirmed` is a person's yes to what the manifest runs, given in the
+     install dialog; the bridge refuses an install without it. */
+  async install(filename, content, overwrite, confirmed) {
     const response = await bridgeFetch('/api/install', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename, content, overwrite: !!overwrite })
+      body: JSON.stringify({ filename, content, overwrite: !!overwrite, confirm: confirmed === true })
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
@@ -163,10 +208,10 @@ const tools = {
     return body;
   },
 
-  async uninstall(filename) {
+  async uninstall(filename, confirmed) {
     const response = await bridgeFetch('/api/uninstall', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename, confirm: true })
+      body: JSON.stringify({ filename, confirm: confirmed === true })
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
