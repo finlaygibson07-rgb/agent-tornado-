@@ -96,8 +96,9 @@ Every open item from the 2026-11-09 audit is closed (the brief is `docs/brief-v4
 - **The audit log** never records a write's content, caps its lines and rolls over.
   **Run records** use their own temp files, are fsynced, and a failed save is a 500.
 - Failures that were swallowed are logged; the saved speed is restored.
-- **CI**: `npm test`, and a GitHub Actions workflow running Node and Python 3.9 and
-  3.12 (with Scrapin).
+- **CI**: `npm test`, and a GitHub Actions workflow running Node and Python 3.10 (plain)
+  and 3.12 (with Scrapin). Python 3.9, macOS's own `python3`, is run locally: GitHub's
+  runners no longer offer it.
 
 Verified live on this Mac for V4.2 (`scripts/ui-check.py`, Chrome in a throwaway
 profile with real clicks, against a running bridge; 17/17):

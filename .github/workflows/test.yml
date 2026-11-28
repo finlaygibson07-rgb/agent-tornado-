@@ -27,8 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # the bridge must run on a plain python3 with nothing installed...
-          - python: "3.9"
+          # the bridge must run on a plain python3 with nothing installed (the
+          # oldest version GitHub's runners still offer; 3.9, macOS's own
+          # python3, is run on the Mac)...
+          - python: "3.10"
             scrapin: false
           # ...and with Scrapin (scrapling needs 3.10+), the way the launcher runs it
           - python: "3.12"
