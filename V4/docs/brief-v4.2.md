@@ -2,11 +2,17 @@
 title: Build brief V4.2
 created: 2026-11-28
 updated: 2026-11-28
-tags: [type/project, status/active]
+tags: [type/project, status/completed]
 aliases: [V4.2 brief]
 ---
 
 # Build brief V4.2
+
+> [!NOTE] Status: done (2026-11-28)
+> Items 1–21 shipped in V4.2 and are verified. 312 tests pass, CI is green on GitHub, and
+> `scripts/ui-check.py` passes 17/17 in Chrome with real clicks. Item 22 (ego live) is
+> **not done**: no empty Ego Lite profile exists, so ego stays off. In CI, plain Python
+> runs on 3.10, because GitHub's runners no longer offer 3.9; 3.9 is tested on the Mac.
 
 **Goal:** finish the build. Close every open item from the 2026-11-09 security and
 architecture audit, so V4 is complete rather than "hardened at the P0 level". Ship
