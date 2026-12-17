@@ -1,0 +1,14 @@
+{
+  "name": "agent-tornado",
+  "version": "4.2.0",
+  "private": true,
+  "description": "The agent tornado: a recursive crew simulation with hands, and a repair loop that fixes a copy of a repo.",
+  "license": "UNLICENSED",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "npm run test:js && npm run test:py",
+    "test:js": "node --test tornado-behavior.test.js",
+    "test:py": "python3 -m unittest test_hands",
+    "check": "python3 hands.py --check"
+  }
+}
