@@ -318,3 +318,26 @@ Not verified here, stated plainly:
   in this environment.
 - **`git diff --no-index` on a real multi-file change** has not been read at 64 KB,
   where the bridge clips it.
+
+## V4.4 cloud model (checkpoint 3, 2026-12-17)
+
+The model is whatever `agent-tornado/model.config.json` names. Every model call —
+planner, subagent loop, parent summaries, judge, page, `fix.js`, `shred.js` — goes
+through the bridge's `/api/model/chat`, which adds the key from the environment and
+forwards to an OpenAI-compatible `/chat/completions` endpoint. The default is the
+local FreeLLMAPI gateway (`http://127.0.0.1:3001/v1`, model `auto`, key from
+`FREELLMAPI_KEY`); the page's CSP is `'self'` only, and the toolbar says "model".
+
+Free-tier limits are handled, not suffered: a 429 or a provider 5xx backs off
+(honouring `Retry-After`, capped at 30s) and retries the same call at most twice.
+Every retry counts against the 120-call cap. A 401 stops the run at once with
+"no model key: set <apiKeyEnv>". Tests cover all three against a stub.
+
+**Verified:** `npm test` in `V4.4/agent-tornado/` is green — 189 JS tests and 179
+Python tests, including the new stubbed 429 / 5xx / 401 tests.
+
+**Not verified, stated plainly:** the cloud model was not verified live. At
+checkpoint 4 `FREELLMAPI_KEY` was not set in the environment, so no live shred or
+fix run was made and no `ui-check` was run. The gateway on :3001 answered 401
+without a key, which at least shows the bridge forwards correctly — but no real
+model has answered yet. Set the key and re-run checkpoint 4 before trusting it.

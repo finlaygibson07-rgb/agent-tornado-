@@ -1,3 +1,6 @@
+> **Current version: V4.4** (`../V4.4/`) — the cloud model through the bridge.
+> This folder keeps V4.2.1, the same switch on the older tree.
+
 # V4 — the repair loop
 
 A copy of `V3/agent-tornado`, plus the one thing V3 could not do: **a loop that
