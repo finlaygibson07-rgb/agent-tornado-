@@ -296,21 +296,23 @@
     }
 
     /* Every model call made anywhere in this run goes through here, so the cap is
-       counted once. A transport failure is retried inside the run -- a flap is not
-       a leaf's verdict. `budgeted` tells the subagent not to charge it twice. */
+       counted once. HTTP retries (429/5xx, at most two) happen inside model.js
+       and are counted there through this hook -- a retry costs cap like any
+       other attempt. A 401 (no model key) and other HTTP failures are never
+       retried here. `budgeted` tells the subagent not to charge it twice. */
+    if (typeof opts.setAttemptHook === 'function') {
+      opts.setAttemptHook(() => budget.takeModelCall());
+    }
     const callModel = async (request) => {
-      let lastError;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      budget.takeModelCall();
+      try {
+        return await opts.callModel(request);
+      } catch (error) {
+        if (error && typeof error.status === 'number' && error.status >= 400) throw error;
+        if (budget.exhausted || (signal && signal.aborted)) throw error;
         budget.takeModelCall();
-        try {
-          return await opts.callModel(request);
-        } catch (error) {
-          lastError = error;
-          if (budget.exhausted || (signal && signal.aborted)) throw error;
-          await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
-        }
+        return await opts.callModel(request);
       }
-      throw lastError;
     };
     timing.prepareMs = now() - prepareStart;
 
@@ -537,8 +539,8 @@
   }
 
   /* --- the terminal entry ---------------------------------------------------
-     `node shred.js --task "..." [--yes] [--model qwen3:14b]` works with no window
-     open, the same way fix.js does. The adapters (Ollama, the bridge, the planner)
+     `node shred.js --task "..." [--yes] [--model <name>]` works with no window
+     open, the same way fix.js does. The adapters (the bridge, the planner)
      live below; the walk owns every decision. parseCli and main are exported so the
      suite can test the flags without running anything. */
 
@@ -547,9 +549,8 @@
   node shred.js --task <text> [options]
 
   --task <text>        the job to shred                                  (required)
-  --model <name>       the Ollama model                     (default qwen3:14b)
-  --model-url <url>    the completion endpoint  (default http://127.0.0.1:11434/api/chat,
-                       or $TORNADO_MODEL_URL)
+  --model <name>       the model name                       (default: from model.config.json)
+  --model-url <url>    a completion endpoint, tests only -- a stub (default: the bridge)
   --repo <path>        the repo each leaf works on a copy of  (default fixtures/broken)
   --bridge <url>       the bridge that holds the hands      (default http://127.0.0.1:8800)
   --work <path>        the scratch root                   (default $HOME/Documents/agent-tornado/work)
@@ -571,7 +572,7 @@
 
   function parseCli(argv) {
     const flags = {
-      model: 'qwen3:14b', bridge: 'http://127.0.0.1:8800', modelUrl: '',
+      model: '', bridge: 'http://127.0.0.1:8800', modelUrl: '',
       turns: 14, writes: 4, maxSubagents: 16, maxCalls: 120, minutes: 45
     };
     for (let i = 0; i < argv.length; i++) {
@@ -597,29 +598,64 @@
     return flags;
   }
 
-  /* model.js run in a bare context: the same client the page and the fix tab use,
-     with the two things it reaches for supplied. */
-  function loadModelClient(app, modelUrl) {
+  /* model.js run in a bare context: the same client the page uses. With a
+     --model-url (tests only) it fetches that stub directly; otherwise it goes
+     through the bridge, which holds the API key, with the same token as the
+     hands -- the route the page and fix.js use. */
+  function loadModelClient(app, modelUrl, base, token) {
     const fs = require('node:fs');
     const path = require('node:path');
     const vm = require('node:vm');
     const code = fs.readFileSync(path.join(app, 'model.js'), 'utf8');
+    const bridgeFetch = async (route, init = {}) => {
+      const { timeout = 180000, signal, ...rest } = init;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      const forward = () => controller.abort();
+      if (signal) signal.aborted ? controller.abort() : signal.addEventListener('abort', forward, { once: true });
+      try {
+        return await fetch(String(base).replace(/\/+$/, '') + route, Object.assign({}, rest, {
+          headers: Object.assign({}, rest.headers, { 'X-Tornado-Token': String(token || '') }),
+          signal: controller.signal }));
+      } catch (error) {
+        if (error && error.name === 'AbortError') {
+          throw new Error(signal && signal.aborted ? 'stopped' : `the bridge did not answer within ${Math.round(timeout / 1000)}s`);
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', forward);
+      }
+    };
     const context = vm.createContext({
       fetch, AbortController, setTimeout, clearTimeout,
       console, JSON, Date, Promise, Math, Object, Array, String, Number, Error,
-      // model.js reads this if it is set; empty means the local Ollama
-      TORNADO_MODEL_URL: modelUrl || ''
+      ...(modelUrl ? { TORNADO_MODEL_URL: modelUrl } : { bridgeFetch })
     });
     vm.runInContext(code, context, { filename: 'agent-tornado/model.js' });
     return {
       chatWithTools: (model, messages, tools, timeoutMs, signal) => context.chatWithTools(model, messages, tools, timeoutMs, signal),
-      askModel: (model, system, user, schema) => context.askModel(model, system, user, schema)
+      askModel: (model, system, user, schema) => context.askModel(model, system, user, schema),
+      setAttemptHook: (fn) => context.__setModelAttemptHook(fn)
     };
+  }
+
+  /* The model named in model.config.json: the CLI's default when --model is
+     absent. '' means the bridge fills in whatever the file names. */
+  function configModel(app) {
+    try {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const config = JSON.parse(fs.readFileSync(path.join(app, 'model.config.json'), 'utf8'));
+      return String(config && config.model || '');
+    } catch (error) {
+      return '';
+    }
   }
 
   /* The CLI's one write to the bridge: the run record. Exported so a scripted test
      can point it at an in-process server and see exactly what would be sent -- no
-     live bridge, no token file, no Ollama. A failed save is reported, never thrown:
+     live bridge and no model. A failed save is reported, never thrown:
      the run itself already happened. */
   async function saveRecordToBridge(base, token, record) {
     try {
@@ -661,10 +697,12 @@
     }
   }
 
-  /* Ask Ollama which models are installed. Returns true/false, or null when
-     Ollama cannot be asked at all (caller decides). */
+  /* Ask a stub endpoint which models exist. Returns true/false, or null when
+     the stub cannot be asked at all (caller decides). Tests only: live runs
+     ask the bridge's /api/model instead. */
   async function checkModelInstalled(modelUrl, modelName) {
-    const base = String(modelUrl || 'http://127.0.0.1:11434/api/chat').replace(/\/api\/chat$/, '').replace(/\/+$/, '');
+    if (!modelUrl) return null;
+    const base = String(modelUrl).replace(/\/api\/chat$/, '').replace(/\/+$/, '');
     try {
       const response = await fetch(base + '/api/tags', { cache: 'no-store' });
       if (!response.ok) return null;
@@ -734,21 +772,23 @@
 
     const modelUrl = flags.modelUrl
       || (typeof process !== 'undefined' && process.env ? process.env.TORNADO_MODEL_URL : '');
-    const client = loadModelClient(APP, modelUrl);
-    const modelName = flags.model;
+    const client = loadModelClient(APP, modelUrl, base, token);
+    const modelName = flags.model || configModel(APP);
 
-    /* Model check: a missing model is exit 3 with the exact pull command --
-       never a silent fallback to another model. A custom --model-url (a stub)
-       skips the check, as does TORNADO_SKIP_MODEL_CHECK for scripted runs. */
-    const skipModelCheck = !!flags.modelUrl
+    /* Model check through the bridge: without a key the run stops here, naming
+       the variable to set -- never a silent fallback to another model. A
+       --model-url stub skips the check, as does TORNADO_SKIP_MODEL_CHECK. */
+    const skipModelCheck = !!modelUrl
       || (typeof process !== 'undefined' && process.env && process.env.TORNADO_SKIP_MODEL_CHECK);
     if (!skipModelCheck) {
-      const installed = await checkModelInstalled(modelUrl, modelName);
-      if (installed === false) {
-        process.stderr.write('model "' + modelName + '" is not installed\n');
-        process.stderr.write('ollama pull ' + modelName + '\n');
-        return 3;
-      }
+      try {
+        const infoResponse = await fetch(base + '/api/model', { cache: 'no-store', headers: { 'X-Tornado-Token': token } });
+        const info = infoResponse.ok ? await infoResponse.json() : null;
+        if (info && info.ok && !info.keySet) {
+          process.stderr.write('no model key: set ' + info.apiKeyEnv + '\n');
+          return 3;
+        }
+      } catch (error) { /* the bridge check above already passed; a missing /api/model is not fatal */ }
     }
 
     /* Warm-up: keep the model loaded while planning/copying happens, so the
@@ -808,6 +848,7 @@
         planMs: Date.now() - planStart, planMeta: plan.meta,
         signal: abort.signal,
         callModel: ({ messages, tools }) => client.chatWithTools(modelName, messages, tools, undefined, abort.signal),
+        setAttemptHook: client.setAttemptHook,
         callTool, judge,
         onEvent: (kind, payload) => {
           if (flags.json) return;

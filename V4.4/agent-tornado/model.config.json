@@ -1,0 +1,7 @@
+{
+  "_comment": "The one place the model is chosen. Any OpenAI-compatible /chat/completions endpoint works: https anywhere, or http on 127.0.0.1. The API key is NEVER written here: it is read from the environment variable named in apiKeyEnv. Default: a local FreeLLMAPI gateway (github.com/tashfeenahmed/freellmapi), which routes across every free tier you have keys for and fails over when one is rate-limited. 'auto' follows its fallback chain; 'fusion' asks a panel of free models and has a judge merge them. To skip the gateway and use OpenRouter directly: baseUrl https://openrouter.ai/api/v1, model meta/muse-ember-1.1:free, apiKeyEnv OPENROUTER_API_KEY.",
+  "baseUrl": "http://127.0.0.1:3001/v1",
+  "model": "auto",
+  "apiKeyEnv": "FREELLMAPI_KEY",
+  "timeoutSeconds": 180
+}

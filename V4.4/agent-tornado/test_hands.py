@@ -380,7 +380,7 @@ class HttpHandTest(unittest.TestCase):
     """An http hand stays on this machine unless its manifest says otherwise."""
 
     def test_a_loopback_url_loads(self):
-        tool = hands.Tool({"id": "local", "kind": "http", "url": "http://127.0.0.1:11434/api/tags"}, "t.json")
+        tool = hands.Tool({"id": "local", "kind": "http", "url": "http://127.0.0.1:9999/api/tags"}, "t.json")
         self.assertFalse(tool.allow_remote)
 
     def test_a_remote_url_needs_the_flag(self):

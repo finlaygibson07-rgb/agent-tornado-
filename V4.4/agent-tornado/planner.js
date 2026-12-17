@@ -10,7 +10,8 @@
  * suite is preferred over file, file over judge.
  *
  * Rules, in order:
- * - The default model is qwen3:14b, defined once here (DEFAULT_MODEL).
+ * - The default model is whatever model.config.json names: an empty model is
+ *   passed through to the bridge, which fills in the config's model.
  * - A typed outline wins: if parseBrief(task) already has structure, that
  *   structure is the plan and the model may only fill in leaves (hands/checks).
  *   The planner only invents structure for a plain one-line task.
@@ -21,7 +22,8 @@
  * - No web search, no outside-work/ side effects, no self-modification. This
  *   file only builds a tree; it never runs it.
  *
- * model may be a name string ('qwen3:14b') with deps.askModel, or a scripted
+ * model may be a name string (or '' for the config's model) with deps.askModel,
+ * or a scripted
  * stand-in { ask: async (system, user, schema) -> parsed } used by the tests.
  * In the browser it uses the page's askModel; in node the caller passes one in.
  *
@@ -35,8 +37,10 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  /* The model name in one place, so a bigger model is a one-line change. */
-  const DEFAULT_MODEL = 'qwen3:14b';
+  /* The model is chosen in model.config.json, not here: '' passes through to
+     the bridge, which fills in the config's model. Kept in one place so the
+     export shape stays stable. */
+  const DEFAULT_MODEL = '';
 
   /* Limits (defaults): depth <= 3, children per node <= 5, leaves <= 12. */
   const DEFAULT_LIMITS = { maxDepth: 3, maxWidth: 5, maxLeaves: 12 };
@@ -45,7 +49,7 @@
    *   python3 hands.py --check   (lists the manifests under tools/)
    * Kept here so unknown hands from the model are dropped, never run. */
   const KNOWN_HANDS = [
-    'git-status', 'run-tests', 'ollama-status',
+    'git-status', 'run-tests',
     'list-dir', 'read-file', 'search-text',
     'write-note',
     'make-work-dir', 'copy-repo', 'write-file',

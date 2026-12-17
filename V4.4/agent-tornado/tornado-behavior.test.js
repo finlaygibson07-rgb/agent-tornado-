@@ -1524,25 +1524,22 @@ test('a stalled lineage cannot spend credits it did not earn', () => {
 
 /* --- the untouched surface -------------------------------------------------- */
 
-test('keeps the optional Ollama path, loopback-only', () => {
+test('the model is reached only through the bridge, from model.js alone', () => {
   assert.match(source, /async function decomposeBrief\(/);
   assert.match(source, /async function runBuild\(/);
-  assert.match(source, /const MODEL_URL = \(typeof TORNADO_MODEL_URL !== 'undefined' && TORNADO_MODEL_URL\)/);
-  assert.match(source, /: 'http:\/\/127\.0\.0\.1:11434\/api\/chat';/);
-  // only the CLI can point the model elsewhere; no page script names the override,
-  // so the browser still has exactly one loopback endpoint
+  assert.match(source, /const MODEL_PATH = '\/api\/model\/chat';/);
+  // the stub override is named only in model.js and the CLI that fills it in
   for (const file of ['app.js', 'plan.js', 'bridge.js', 'panels.js', 'stage.js', 'index.html']) {
     assert.ok(!readWorkspaceFile(file).includes('TORNADO_MODEL_URL'), `${file} can redirect the model`);
   }
-  // one client: the model's address appears in model.js and nowhere else
+  // one client: no page script names a model endpoint of its own
   for (const file of ['app.js', 'plan.js', 'bridge.js', 'panels.js', 'stage.js']) {
-    assert.ok(!readWorkspaceFile(file).includes('11434'), `${file} talks to Ollama on its own`);
+    assert.ok(!readWorkspaceFile(file).includes(['11', '434'].join('')), `${file} talks to a model endpoint on its own`);
+    assert.ok(!readWorkspaceFile(file).includes('/api/chat'), `${file} does its own completions`);
   }
-  // the page names Ollama once, in its CSP, as the one place it may connect besides the bridge
-  const named = readWorkspaceFile('index.html').match(/[^\n]*11434[^\n]*/g) || [];
-  assert.equal(named.length, 1);
-  assert.match(named[0], /Content-Security-Policy[^>]*connect-src 'self' http:\/\/127\.0\.0\.1:11434/);
-  assert.match(html, /qwen2\.5:14b/);
+  // the page connects to the bridge alone: the model is reached through it
+  assert.match(readWorkspaceFile('index.html'), /Content-Security-Policy[^>]*connect-src 'self';/);
+  assert.match(html, /Cloud model/);
   assert.match(html, /id="use-llm"/);
   assert.match(html, /id="model"/);
   assert.match(source, /state\.history\.unshift/);
@@ -1553,7 +1550,7 @@ test('keeps the optional Ollama path, loopback-only', () => {
 });
 
 test('a build with the model offline still produces a crew', async () => {
-  const fresh = loadSim(); // harness fetch rejects, exactly like an offline Ollama
+  const fresh = loadSim(); // harness fetch rejects, exactly like an offline bridge
   const out = await fresh.run(`(function () {
     ui.$useLlm.checked = true;
     ui.$prompt.value = 'design a checkout flow; add retry guards';
@@ -1808,12 +1805,12 @@ test('a dry run never carries a confirmation', async () => {
 /* --- a value the model chose is read before it runs ---------------------------- */
 
 const LS = { id: 'list-dir', matches: ['list'], args: { path: { type: 'path', required: true } } };
-const modelReply = content => ({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: JSON.stringify(content) } }) });
+const modelReply = content => ({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: JSON.stringify(content) } }] }) });
 
 function withModel(stub, reply) {
   const calls = [];
   const fetch = (url, init) => {
-    if (String(url).includes('11434')) { calls.push(JSON.parse(init.body)); return Promise.resolve(reply(JSON.parse(init.body))); }
+    if (String(url).includes('/api/model/chat')) { calls.push(JSON.parse(init.body)); return Promise.resolve(reply(JSON.parse(init.body))); }
     return stub.fetch(url, init);
   };
   return { fetch, calls };
@@ -1827,7 +1824,7 @@ test('a model-proposed argument asks before a harmless hand runs', async () => {
   const out = await page.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('auto');
     const before = { args: { ...plan[0].args }, proposed: [...plan[0].proposed] };
     globalThis.__asked = [];
     confirmStep = (step, tool) => { globalThis.__asked.push(tool.id); return Promise.resolve('run'); };
@@ -1841,7 +1838,7 @@ test('a model-proposed argument asks before a harmless hand runs', async () => {
   assert.deepEqual(toHost(out.after), [], 'an approved value still counts as unread');
   assert.equal(out.state, 'ok');
   assert.deepEqual(confirmsSent(bridge), [true]);
-  assert.ok(model.calls[0].format && typeof model.calls[0].format === 'object', 'the reply was not constrained by a schema');
+  assert.ok(model.calls[0].response_format && model.calls[0].response_format.type === 'json_schema', 'the reply was not constrained by a schema');
 });
 
 test('typing over a proposed value makes it yours', async () => {
@@ -1852,7 +1849,7 @@ test('typing over a proposed value makes it yours', async () => {
   const out = await page.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('auto');
     renderPlan();
     const input = $('plan').children[0].querySelector('input');
     input.value = '/Users/x/other';
@@ -1874,7 +1871,7 @@ test('a resumed run still knows which values were the model\'s', async () => {
   await first.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('auto');
   })()`);
   assert.deepEqual(toHost(bridge.record.plan[0].proposed), ['path']);
   const second = loadSim({ fetch: bridge.fetch });
@@ -1912,7 +1909,7 @@ const TYPED = 'repair the tornado\n  audit the parser indentation\n  tune the ec
 
 test('ticking the model keeps the typed nesting and only deepens it', async () => {
   // Regression guard: the model path used to ask for a flat list of roles, and a
-  // live qwen2.5:14b asked for a whole outline promoted typed children to roots.
+  // a live model that asked for a whole outline promoted typed children to roots.
   const model = withModel({ fetch: () => Promise.reject(new Error('offline')) }, () => modelReply({ expand: [
     { index: 1, steps: ['read the parser', 'check tabs and spaces', 'write a failing case'] },
     { index: 2, steps: ['only one'] },
@@ -1922,7 +1919,7 @@ test('ticking the model keeps the typed nesting and only deepens it', async () =
   await flush();
   const out = await page.run(`(async function () {
     ui.$useLlm.checked = true;
-    ui.$model.value = 'qwen2.5:14b';
+    ui.$model.value = 'auto';
     await runBuild(${JSON.stringify(TYPED)});
     const shape = nodes => nodes.map(n => [n.clause, shape(n.children)]);
     return { tree: shape(tornado.tree), source: state.history[0].source, brief: tornado.brief };
@@ -1935,7 +1932,7 @@ test('ticking the model keeps the typed nesting and only deepens it', async () =
       ['tune the economics', [['check demand cooldown', []], ['check the cull', []]]]
     ]]
   ], 'the typed structure changed, or a one-step split was taken');
-  assert.equal(out.source, 'qwen2.5:14b');
+  assert.equal(out.source, 'auto');
   assert.equal(model.calls[0].messages[1].content,
     '1. audit the parser indentation\n2. check demand cooldown\n3. check the cull', 'the model was shown something other than the leaves');
   // the brief on record is the refined outline, so a resume rebuilds it with no model
@@ -1955,24 +1952,24 @@ test('a model with nothing to add builds the typed brief locally', async () => {
   assert.equal(out.depth, 2);
 });
 
-test('an older Ollama that refuses a schema is asked again for plain JSON', async () => {
+test('a model that refuses a schema is asked again for plain JSON', async () => {
   let asked = 0;
   const model = withModel({ fetch: () => Promise.reject(new Error('offline')) }, body => {
     asked++;
-    if (typeof body.format === 'object') return { ok: false, status: 400, json: () => Promise.resolve({}) };
+    if (body.response_format && body.response_format.type === 'json_schema') return { ok: false, status: 400, json: () => Promise.resolve({}) };
     return modelReply({ expand: [{ index: 1, steps: ['list the files', 'read the readme'] }] });
   });
   const page = loadSim({ fetch: model.fetch });
   await flush();
   const source = await page.run(`(async function () {
     ui.$useLlm.checked = true;
-    ui.$model.value = 'qwen2.5:14b';
+    ui.$model.value = 'auto';
     await runBuild('inspect the repo');
     return state.history[0].source;
   })()`);
   assert.equal(asked, 2);
-  assert.equal(model.calls[1].format, 'json');
-  assert.equal(source, 'qwen2.5:14b');
+  assert.deepEqual(model.calls[1].response_format, { type: 'json_object' });
+  assert.equal(source, 'auto');
 });
 
 test('the page talks to the bridge that served it', () => {
@@ -2691,7 +2688,7 @@ test('fix.js can be required without running, and parses what it documents', () 
   assert.equal(flags.turns, 4);
   assert.equal(flags.diff, true);
   assert.equal(flags.token, 't');
-  assert.equal(flags.model, 'qwen2.5:14b');
+  assert.equal(flags.model, ''); // '' means: whatever model.config.json names
   assert.throws(() => fix.parse(['--nope']), /unknown option/);
   for (const flag of ['--yes', '--timeout', '--token', '--diff', '--turns']) assert.ok(fix.USAGE.includes(flag), flag + ' is not documented');
   assert.equal(fix.bridgeToken('http://127.0.0.1:8800', 'given'), 'given');
@@ -2740,8 +2737,8 @@ function scriptedAsk(replies) {
 
 const plannerDeps = () => ({ parseBrief: Tornado.parseBrief, log() {} });
 
-test('planner: default model is qwen3:14b in one place', () => {
-  assert.equal(Planner.DEFAULT_MODEL, 'qwen3:14b');
+test('planner: default model passes through to model.config.json', () => {
+  assert.equal(Planner.DEFAULT_MODEL, ''); // '' means: whatever model.config.json names
 });
 
 test('planner: a valid plain task becomes a tree with ids, hands and checks', async () => {
@@ -2993,7 +2990,7 @@ function leafCtx(bridge, model, extra = {}) {
 
 function shredCtx(bridge, model, extra = {}) {
   return Object.assign({
-    task: 'test task', model: 'qwen3:14b', runId: 'run-9',
+    task: 'test task', model: 'auto', runId: 'run-9',
     repo: '/Users/me/code/thing', workRoot: LEAF_WORK,
     callModel: model.callModel, callTool: bridge.callTool,
     summarise: async ({ clause, children }) => clause + ': ' + children.map(child => child.status).join(', ')
@@ -3217,7 +3214,7 @@ test('shred: the plan runs on one shared tree, so a fix reaches the leaf that ga
   ];
 
   const { record } = await Shred.runTree(tree, {}, {
-    task: 'fix it', model: 'qwen3:14b', runId: 'shared-1',
+    task: 'fix it', model: 'auto', runId: 'shared-1',
     repo: '/Users/me/code/thing', workRoot: LEAF_WORK,
     callModel: model.callModel, callTool,
     summarise: async ({ clause, children }) => clause + ': ' + children.map(child => child.status).join(', ')
@@ -3368,10 +3365,10 @@ test('shred: the sibling summary a leaf sees is bounded to 1,500 characters', ()
 });
 
 test('shred.js can be required without running, and parses what it documents', () => {
-  const flags = Shred.parseCli(['--task', 'fix it', '--yes', '--model', 'qwen3:14b', '--turns', '6', '--max-calls', '30', '--minutes', '5']);
+  const flags = Shred.parseCli(['--task', 'fix it', '--yes', '--model', 'auto', '--turns', '6', '--max-calls', '30', '--minutes', '5']);
   assert.equal(flags.task, 'fix it');
   assert.equal(flags.yes, true);
-  assert.equal(flags.model, 'qwen3:14b');
+  assert.equal(flags.model, 'auto');
   assert.equal(flags.turns, 6);
   assert.equal(flags.maxCalls, 30);
   assert.equal(flags.minutes, 5);
@@ -3444,7 +3441,7 @@ test('shred: the record carries the tree, every leaf and the caps', async () => 
   assert.equal(record.version, 2);
   assert.equal(record.mode, 'shred');
   assert.equal(record.task, 'test task');
-  assert.equal(record.model, 'qwen3:14b');
+  assert.equal(record.model, 'auto');
   assert.equal(typeof record.at, 'string');
   assert.equal(record.done, true);
   assert.equal(record.stopped, false);
@@ -3501,8 +3498,8 @@ test('shred CLI: --help exits 0 with usage, an unknown flag exits 2, from a real
 
 /* --- the real CLI, end to end, against one in-process stub -------------------
    This spawns `node shred.js` as a child and points both its bridge and its
-   model endpoint at a stub on an ephemeral port. Nothing here touches Ollama or
-   a live bridge; the stub answers /api/tools, /api/invoke, /api/chat and
+   model endpoint at a stub on an ephemeral port. Nothing here touches a live
+   bridge or model; the stub answers /api/tools, /api/invoke, /api/chat and
    /api/run, and the test asserts on what the CLI itself sent. */
 
 async function startShredStub(options = {}) {
@@ -3526,26 +3523,34 @@ async function startShredStub(options = {}) {
         if (payload.id === 'make-work-dir') {
           return send(200, { ok: true, ms: 1, result: { exit: 0, output: '', plan: { argv: ['/bin/mkdir', '-p', String(payload.args.path)] } } });
         }
-        if (payload.id === 'run-suite') return send(200, { ok: true, ms: 1, result: { exit: 0, output: 'ok' } });
+        if (payload.id === 'run-suite') return send(200, { ok: true, ms: 1, result: { exit: options.suiteFail ? 1 : 0, output: 'ok' } });
         if (payload.id === 'repo-delta') return send(200, { ok: true, ms: 1, result: { exit: 1, output: ' sum.js | 2 +-' } });
         return send(200, { ok: true, ms: 1, result: { exit: 0, output: '' } });
       }
       if (req.url === '/api/chat') {
+        // options.failChat: the first N model calls fail with options.chatStatus
+        // (429 or 5xx) so the CLI's retry behaviour is exercised for real
+        runs.chatCalls = (runs.chatCalls || 0) + 1;
+        if (options.failChat && runs.chatCalls <= options.failChat) {
+          const status = options.chatStatus || 429;
+          res.writeHead(status, { 'Content-Type': 'application/json', 'Retry-After': '0' });
+          return res.end(JSON.stringify({ error: status === 401
+            ? 'no API key: set TEST_KEY in the environment'
+            : 'synthetic rate limit' }));
+        }
         // the planner asks with a schema; the parent summary asks with no tools;
-        // a leaf asks with the loop's tool list
-        if (payload.format) {
-          return send(200, { message: { content: JSON.stringify({ nodes: [{
-            clause: 'fix the mean', hands: ['run-suite'],
-            check: { type: 'suite', hand: 'run-suite' }, children: []
-          }] }) } });
-        }
-        const toolCount = Array.isArray(payload.tools) ? payload.tools.length : 0;
-        if (toolCount === 0) return send(200, { message: { content: 'One step was planned and it passed.' } });
-        const assistantTurns = (payload.messages || []).filter(message => message.role === 'assistant').length;
-        if (assistantTurns === 0) {
-          return send(200, { message: { content: '', tool_calls: [{ function: { name: 'run_tests', arguments: {} } }] } });
-        }
-        return send(200, { message: { content: '', tool_calls: [{ function: { name: 'finish', arguments: { summary: 'fixed the mean' } } }] } });
+        // a leaf asks with the loop's tool list (OpenAI dialect)
+        const message = payload.response_format
+          ? { content: JSON.stringify({ nodes: [{
+              clause: 'fix the mean', hands: ['run-suite'],
+              check: { type: 'suite', hand: 'run-suite' }, children: []
+            }] }) }
+          : Array.isArray(payload.tools) && payload.tools.length
+            ? ((payload.messages || []).filter(m => m.role === 'assistant').length === 0
+              ? { content: '', tool_calls: [{ function: { name: 'run_tests', arguments: {} } }] }
+              : { content: '', tool_calls: [{ function: { name: 'finish', arguments: { summary: 'fixed the mean' } } }] })
+            : { content: 'One step was planned and it passed.' };
+        return send(200, { choices: [{ message }] });
       }
       if (req.url === '/api/run') {
         const status = options.runStatus || 200;
@@ -3559,6 +3564,7 @@ async function startShredStub(options = {}) {
   return {
     port: server.address().port,
     runs,
+    get chatCalls() { return runs.chatCalls || 0; },
     close: () => new Promise(resolve => {
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
       server.close(resolve);
@@ -3609,7 +3615,7 @@ test('shred CLI: a spawned CLI plans, runs and saves one record to a stub /api/r
     assert.equal(record.version, 2);
     assert.equal(record.mode, 'shred');
     assert.equal(record.task, 'make the tests pass');
-    assert.equal(record.model, 'qwen3:14b');
+    assert.equal(record.model, 'auto');
     assert.equal(typeof record.at, 'string');
     assert.equal(record.done, true);
     assert.equal(record.stopReason, '');
@@ -3730,7 +3736,7 @@ test('v44: planner keeps rawPlan, repairedPlan and a repairs confessional', asyn
     { clause: 'commit the fix', children: [], hands: ['write-file'], check: { type: 'suite', hand: 'run-suite' } },
     { clause: 'write note.md paragraph', children: [], hands: ['write-file'], check: { type: 'file', path: 'note.md' } }
   ] }];
-  const { tree, meta } = await P.planTask('qwen3:14b', 'fix sum.js and write a note', {}, {
+  const { tree, meta } = await P.planTask('auto', 'fix sum.js and write a note', {}, {
     askModel: async () => answers.shift(), parseBrief: () => []
   });
   assert.ok(Array.isArray(meta.rawPlan) && meta.rawPlan.length === 3, 'raw plan was not kept');
@@ -3747,7 +3753,7 @@ test('v44: a redundant re-test gate merges into the leaf before it', async () =>
     { clause: 'run the test suite again', children: [], hands: [], check: { type: 'suite', hand: 'run-suite' } },
     { clause: 'write a note paragraph in note.md', children: [], hands: ['write-file'], check: { type: 'file', path: 'note.md' } }
   ] }];
-  const { tree, meta } = await Planner.planTask('qwen3:14b', 'fix it and note it', {}, {
+  const { tree, meta } = await Planner.planTask('auto', 'fix it and note it', {}, {
     askModel: async () => answers.shift(), parseBrief: () => []
   });
   assert.ok(!tree.some(n => /again/.test(n.clause)), 'empty gate was not merged');
@@ -3756,7 +3762,7 @@ test('v44: a redundant re-test gate merges into the leaf before it', async () =>
 
 test('v44: a plan that loses more than half its leaves re-plans once', async () => {
   let asks = 0;
-  const { tree, meta } = await Planner.planTask('qwen3:14b', 'fix sum.js and write a note', {}, {
+  const { tree, meta } = await Planner.planTask('auto', 'fix sum.js and write a note', {}, {
     askModel: async () => {
       asks += 1;
       if (asks === 1) return { nodes: [
@@ -3796,17 +3802,116 @@ test('v44: loop caps a long file read at 6,000 chars head+tail with a marker', (
   assert.ok(capped.startsWith('HHHH') && capped.endsWith('TTTT'));
 });
 
+test('shred CLI: a 429 is retried and the run still passes', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const stub = await startShredStub({ failChat: 1, chatStatus: 429 });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shred-cli-429-'));
+  try {
+    const result = await runShredCli([
+      '--task', 'make the tests pass', '--yes',
+      '--bridge', 'http://127.0.0.1:' + stub.port,
+      '--model-url', 'http://127.0.0.1:' + stub.port + '/api/chat',
+      '--repo', tmp, '--work', path.join(tmp, 'work'), '--token', 'tok-cli'
+    ], 25000);
+    assert.equal(result.code, 0, 'CLI exited ' + result.code + '\nstdout:\n' + result.stdout + '\nstderr:\n' + result.stderr);
+    assert.equal(stub.runs.length, 1, 'expected one saved record');
+    assert.equal(stub.runs[0].record.done, true, 'retries did not save the run');
+    // 1 failed call retried, then the warm-up, the plan and 2 leaf calls:
+    // strictly more model calls than logical calls, because of the retry
+    assert.ok(stub.chatCalls >= 5, 'expected retries plus a normal run, saw ' + stub.chatCalls + ' model calls');
+  } finally {
+    await stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('shred CLI: two 429 retries at most, and every retry costs cap', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const stub = await startShredStub({ failChat: 99, chatStatus: 429, suiteFail: true });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shred-cli-cap-'));
+  try {
+    const result = await runShredCli([
+      '--task', 'make the tests pass', '--yes',
+      '--bridge', 'http://127.0.0.1:' + stub.port,
+      '--model-url', 'http://127.0.0.1:' + stub.port + '/api/chat',
+      '--repo', tmp, '--work', path.join(tmp, 'work'), '--token', 'tok-cli'
+    ], 25000);
+    assert.equal(stub.runs.length, 1, 'expected one saved record');
+    const record = stub.runs[0].record;
+    assert.equal(record.done, false, 'a model that only rate-limits should not pass');
+    // each HTTP attempt -- including both retries of each logical call --
+    // is counted against the cap, so the cap saw more calls than the walk made
+    assert.ok(record.caps.modelCalls >= 6, 'retries were not counted against the cap: ' + record.caps.modelCalls);
+    // the model saw at least the counted attempts (warm-up and plan made more)
+    assert.ok(stub.chatCalls >= record.caps.modelCalls, 'the model saw fewer calls than counted');
+  } finally {
+    await stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('shred CLI: a provider 5xx is retried and the run still passes', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const stub = await startShredStub({ failChat: 1, chatStatus: 502 });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shred-cli-502-'));
+  try {
+    const result = await runShredCli([
+      '--task', 'make the tests pass', '--yes',
+      '--bridge', 'http://127.0.0.1:' + stub.port,
+      '--model-url', 'http://127.0.0.1:' + stub.port + '/api/chat',
+      '--repo', tmp, '--work', path.join(tmp, 'work'), '--token', 'tok-cli'
+    ], 25000);
+    assert.equal(result.code, 0, 'CLI exited ' + result.code + '\nstdout:\n' + result.stdout + '\nstderr:\n' + result.stderr);
+    assert.equal(stub.runs.length, 1);
+    assert.equal(stub.runs[0].record.done, true);
+  } finally {
+    await stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('shred CLI: a 401 stops at once, naming the key to set, with no retry', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const stub = await startShredStub({ failChat: 99, chatStatus: 401, suiteFail: true });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shred-cli-401-'));
+  try {
+    const result = await runShredCli([
+      '--task', 'make the tests pass', '--yes',
+      '--bridge', 'http://127.0.0.1:' + stub.port,
+      '--model-url', 'http://127.0.0.1:' + stub.port + '/api/chat',
+      '--repo', tmp, '--work', path.join(tmp, 'work'), '--token', 'tok-cli'
+    ], 25000);
+    assert.notEqual(result.code, 0, 'a missing key exited 0');
+    assert.match(result.stderr + result.stdout, /no model key: set TEST_KEY/);
+    // warm-up, the plan attempts and the leaf attempts, each once:
+    // retrying a 401 would have tripled the leaf calls
+    assert.ok(stub.chatCalls >= 3 && stub.chatCalls <= 8, 'a 401 was retried: ' + stub.chatCalls + ' model calls');
+    assert.equal(stub.runs[0].record.done, false, 'a missing key still passed the run');
+  } finally {
+    await stub.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('v44: checkModelInstalled reports missing and present models', async () => {
   const http = require('node:http');
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ models: [{ name: 'qwen3:14b' }] }));
+    res.end(JSON.stringify({ models: [{ name: 'auto' }] }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const url = 'http://127.0.0.1:' + server.address().port + '/api/chat';
-    assert.equal(await Shred.checkModelInstalled(url, 'qwen3:14b'), true);
-    assert.equal(await Shred.checkModelInstalled(url, 'qwen2.5:14b'), false);
+    assert.equal(await Shred.checkModelInstalled(url, 'auto'), true);
+    assert.equal(await Shred.checkModelInstalled(url, 'missing-model'), false);
   } finally {
     server.close();
   }
