@@ -1,4 +1,10 @@
-/* model.js -- the local model: the one place the workspace talks to Ollama.
+/* model.js -- the model: the one place the workspace asks it anything.
+ *
+ * The model is a cloud endpoint that speaks the OpenAI chat-completions dialect
+ * (OpenRouter's free models by default). It is chosen in model.config.json, and
+ * the API key lives only in the bridge's environment: this file asks the bridge
+ * (`/api/model/chat`), and the bridge adds the key and forwards the call. So the
+ * page never holds the key, and the CSP lets it connect to the bridge alone.
  *
  * Three questions are ever put to it: how does this brief decompose, what should
  * these arguments be, and -- in the repair loop -- what should happen next. The
@@ -10,19 +16,22 @@
  * The model never gets the last word on structure. The brief is parsed first and
  * the model may only add sub-steps under its leaves, so a typed outline survives
  * by construction -- asking a model to hand back the whole outline was tried, and
- * a live qwen2.5:14b promoted typed children to siblings. The refined tree goes
- * back out as indented text through the same `parseBrief` as any brief, so it is
- * held to the same budgets and depth cap, and a resumed run rebuilds the same
- * tree from its record with no model at all.
+ * a live model promoted typed children to siblings. The refined tree goes back
+ * out as indented text through the same `parseBrief` as any brief, so it is held
+ * to the same budgets and depth cap, and a resumed run rebuilds the same tree
+ * from its record with no model at all.
  *
- * Loaded by index.html after bridge.js and before plan.js. Needs `Tornado`.
+ * Loaded by index.html after bridge.js and before plan.js. Needs `Tornado` and
+ * `bridgeFetch` (fix.js supplies its own `bridgeFetch`).
  */
 'use strict';
 
-const MODEL_URL = 'http://127.0.0.1:11434/api/chat';
-/* How long one answer may take. A 14B model on a laptop, with a dozen turns of
-   transcript to read, regularly needs more than half a minute -- 30s aborted the
-   first live repair run mid-job -- so the default is three minutes. */
+/* The bridge route that forwards to the configured endpoint. A `model` of ''
+   or null means "whatever model.config.json names". */
+const MODEL_PATH = '/api/model/chat';
+/* How long one answer may take. With a dozen turns of transcript to read, a
+   model regularly needs more than half a minute -- 30s aborted the first live
+   repair run mid-job -- so the default is three minutes. */
 const MODEL_TIMEOUT = 180000;
 
 /* How many sub-steps the model may add under one leaf, and how many leaves it
@@ -61,84 +70,130 @@ const PROPOSE_SCHEMA = {
   required: ['steps']
 };
 
-/* One question, one JSON answer. The reply is constrained by `schema` where the
-   installed Ollama understands one; an older Ollama refuses a schema with a 400,
-   and is asked again for plain JSON rather than failing the build. Either way the
-   caller validates the shape: a schema narrows a reply, it does not prove it. */
-async function askModel(model, system, user, schema) {
-  // The deadline covers the body as well as the headers: a model can answer the
-  // headers at once and then take minutes over the reply itself.
-  const ask = async format => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), MODEL_TIMEOUT);
-    try {
-      const response = await fetch(MODEL_URL, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ model, stream: false, format, messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user }
-        ] })
-      });
-      return { status: response.status, ok: response.ok, payload: response.ok ? await response.json() : null };
-    } catch (error) {
-      if (error && error.name === 'AbortError') {
-        throw new Error(`the model took longer than ${Math.round(MODEL_TIMEOUT / 1000)}s to answer`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
-  let response = await ask(schema || 'json');
-  if (schema && response.status === 400) response = await ask('json');
-  if (!response.ok) throw new Error('Ollama HTTP ' + response.status);
-  const payload = response.payload;
-  const text = payload && payload.message ? payload.message.content : '';
-  try {
-    return JSON.parse(text || '{}');
-  } catch (error) {
-    throw new Error('Ollama replied with something that is not JSON');
+/* One POST to the bridge's model route. Returns { status, ok, payload }.
+   The deadline covers the body as well as the headers: a model can answer the
+   headers at once and then take minutes over the reply itself. A Stop button's
+   `signal` ends the wait too, and says 'stopped' rather than timing out. */
+async function postModel(body, timeoutMs, signal) {
+  const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : MODEL_TIMEOUT;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, limit);
+  const forward = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', forward, { once: true });
   }
+  // the page and fix.js supply bridgeFetch (token and base added); a bare
+  // context with only fetch is the test harness
+  const send = typeof bridgeFetch === 'function'
+    ? (path, init) => bridgeFetch(path, Object.assign({ timeout: limit + 5000 }, init))
+    : fetch;
+  try {
+    const response = await send(MODEL_PATH, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: controller.signal
+    });
+    let payload = null;
+    try { payload = await response.json(); } catch (error) {
+      if (controller.signal.aborted) throw error;
+      payload = null;
+    }
+    return { status: response.status, ok: response.ok, payload };
+  } catch (error) {
+    if (timedOut) throw new Error(`the model took longer than ${Math.round(limit / 1000)}s to answer`);
+    if (signal && signal.aborted) throw new Error('stopped');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', forward);
+  }
+}
+
+function modelError(response) {
+  const p = response.payload || {};
+  const detail = (p.error && (p.error.message || p.error)) || '';
+  return new Error('model HTTP ' + response.status + (detail ? ': ' + String(detail).slice(0, 300) : ''));
+}
+
+/* A reply's text as JSON. Free models often wrap it in a ``` fence or add a
+   sentence around it, so the outermost {...} is taken when the whole is not JSON. */
+function parseJsonReply(text) {
+  const raw = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(raw || '{}'); } catch (error) { /* fall through */ }
+  const first = raw.indexOf('{');
+  const last = raw.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    try { return JSON.parse(raw.slice(first, last + 1)); } catch (error) { /* fall through */ }
+  }
+  throw new Error('the model replied with something that is not JSON');
+}
+
+/* One question, one JSON answer. The reply is constrained by `schema` where the
+   model supports structured output; one that refuses it with a 400 is asked for
+   a plain JSON object, and then for nothing but the prompt's own instructions,
+   rather than failing the build. Either way the caller validates the shape: a
+   schema narrows a reply, it does not prove it. */
+async function askModel(model, system, user, schema) {
+  const formats = [];
+  if (schema) formats.push({ type: 'json_schema', json_schema: { name: 'reply', strict: false, schema } });
+  formats.push({ type: 'json_object' }, null);
+  const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+  let response;
+  for (const format of formats) {
+    response = await postModel({ model: model || null, messages, ...(format ? { response_format: format } : {}) });
+    if (response.status !== 400) break;
+  }
+  if (!response.ok) throw modelError(response);
+  const choice = response.payload && Array.isArray(response.payload.choices) ? response.payload.choices[0] : null;
+  return parseJsonReply(choice && choice.message ? choice.message.content : '');
+}
+
+/* The loop keeps its transcript in a dialect-free shape: an assistant turn
+   carries `tool_calls: [{ function: { name, arguments } }]` with arguments as an
+   object, and each result is `{ role: 'tool', tool_name, content }` in order.
+   The OpenAI dialect wants ids tying each result to its call and arguments as a
+   JSON string, so they are added here, in order, on the way out. */
+function toOpenAiMessages(messages) {
+  const pending = [];
+  let next = 0;
+  return messages.map(message => {
+    if (message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      const calls = message.tool_calls.map(call => {
+        const fn = (call && call.function) || {};
+        const id = call.id || 'call_' + (next++);
+        pending.push({ id, name: fn.name });
+        return { id, type: 'function', function: {
+          name: String(fn.name || ''),
+          arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {})
+        } };
+      });
+      return { role: 'assistant', content: message.content || null, tool_calls: calls };
+    }
+    if (message.role === 'tool') {
+      const owner = pending.shift() || { id: 'call_' + (next++), name: message.tool_name };
+      return { role: 'tool', tool_call_id: message.tool_call_id || owner.id, content: String(message.content || '') };
+    }
+    return { role: message.role, content: message.content };
+  });
 }
 
 /* One turn of the repair loop: what should happen next, given everything that
    already happened. The reply is a tool call or a sentence, and both come back so
    the loop can decide -- this function does not choose, it only asks.
 
-   No `format` here on purpose. A JSON schema and a tool call are two different
-   constraints, and asking for both is how a model ends up answering in neither.
-   Arguments arrive as an object from Ollama and as a JSON string from some
-   models, so both are normalised before the loop sees them. */
+   No `response_format` here on purpose. A JSON schema and a tool call are two
+   different constraints, and asking for both is how a model ends up answering in
+   neither. Arguments arrive as a JSON string in this dialect (and as an object
+   from some providers), so both are normalised before the loop sees them. */
 async function chatWithTools(model, messages, tools, timeoutMs, signal) {
   const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : MODEL_TIMEOUT;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), limit);
-  // a Stop button's signal ends the wait too, rather than leaving it to run out
-  const forward = () => controller.abort();
-  if (signal) {
-    if (signal.aborted) controller.abort();
-    else signal.addEventListener('abort', forward, { once: true });
-  }
-  let payload;
-  try {
-    const response = await fetch(MODEL_URL, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-      body: JSON.stringify({ model, stream: false, messages, tools })
-    });
-    if (!response.ok) throw new Error('Ollama HTTP ' + response.status);
-    payload = await response.json();
-  } catch (error) {
-    // an abort says "This operation was aborted", which names nothing you can act on
-    if (error && error.name === 'AbortError') {
-      if (signal && signal.aborted) throw new Error('stopped');
-      throw new Error(`the model took longer than ${Math.round(limit / 1000)}s to answer`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-    if (signal) signal.removeEventListener('abort', forward);
-  }
-  const message = (payload && payload.message) || {};
+  // an abort says "This operation was aborted", which names nothing you can
+  // act on, so postModel turns it into the deadline or 'stopped'
+  const response = await postModel({ model: model || null, messages: toOpenAiMessages(messages), tools }, limit, signal);
+  if (!response.ok) throw modelError(response);
+  const choice = response.payload && Array.isArray(response.payload.choices) ? response.payload.choices[0] : null;
+  const message = (choice && choice.message) || {};
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   return {
     content: String(message.content || ''),

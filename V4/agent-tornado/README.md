@@ -54,6 +54,50 @@ python3 hands.py --dry-run       # validate and plan, never execute anything
 python3 hands.py --verbose       # log every request
 ```
 
+### The model: a gauntlet of free cloud models, no local model
+
+Nothing runs locally. The model is any endpoint that speaks the OpenAI chat-completions
+dialect, chosen in one place, **`model.config.json`**. By default that is a local
+[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) gateway (MIT): you give it
+free-tier keys for as many providers as you like (Google, Groq, Cerebras, Mistral,
+OpenRouter, NVIDIA, …) and it routes each request across them, failing over when one is
+rate-limited.
+
+```json
+{ "baseUrl": "http://127.0.0.1:3001/v1", "model": "auto",
+  "apiKeyEnv": "FREELLMAPI_KEY", "timeoutSeconds": 180 }
+```
+
+`model` is `auto` (its fallback chain), `fusion` (a panel of free models, merged by a
+judge), or one model id. `TORNADO_MODEL` overrides it for one run. `baseUrl` must be
+https, or plain http on `127.0.0.1` only. Without the gateway, point straight at
+OpenRouter: `https://openrouter.ai/api/v1`, `meta/muse-ember-1.1:free`,
+`OPENROUTER_API_KEY`.
+
+Setting up the gateway (Docker Desktop running):
+
+```sh
+git clone https://github.com/tashfeenahmed/freellmapi.git ~/freellmapi && cd ~/freellmapi
+printf "ENCRYPTION_KEY=%s\nPORT=3001\n" "$(openssl rand -hex 32)" > .env && chmod 600 .env
+docker compose up -d        # listens on 127.0.0.1:3001 only
+```
+
+Open http://127.0.0.1:3001, create the account, add provider keys on **Keys**, and copy
+the unified key from that page's header.
+
+The key is **never** in a file in this repo: the bridge reads it from the environment
+variable `apiKeyEnv` names, and the page and `fix.js` reach the model only through the
+bridge (`POST /api/model/chat`), so the key never enters the page. Shell hands do not
+inherit it either (they get `SAFE_ENV` only). Set it where the bridge starts:
+
+```sh
+export FREELLMAPI_KEY=…              # in ~/.zshrc, then ./launch.command from a Terminal
+launchctl setenv FREELLMAPI_KEY …    # so a double-clicked agent tornado.app sees it too (until reboot)
+```
+
+A bridge that was already running keeps the environment it started with: `./stop.command`
+and start it again after setting the key. The rail says so when no key is set.
+
 The app also opens straight from disk (`open index.html`). It works completely —
 splitting, scheduling, learning, rendering — but with no hands, because the bridge is
 what gives it hands. The rail says so rather than failing silently.
@@ -231,7 +275,6 @@ in `fix.json` that only the repair loop drives (see [The repair loop](#the-repai
 | `read-file` | file-read | read a UTF-8 file, refuses anything over 64 KB |
 | `search-text` | shell | case-insensitive search under a directory |
 | `write-note` | file-write · destructive | write a markdown note into the output folder |
-| `ollama-status` | http | ask the local Ollama which models are installed |
 | `read-web` | web-read | read one http(s) page as text — the only hand that leaves this machine |
 
 `read-web` is the one that needed arguing about, and [How the bridge stays
@@ -386,7 +429,7 @@ outputs would not fit in one request to the bridge.
   `launch.command` opens and `fix.js` (reading `.run/`) have.
 - **The page runs no inline code.** All of its script is in files the bridge serves,
   and a Content-Security-Policy (header and meta) allows scripts from the bridge only
-  and connections only to the bridge and to Ollama on loopback.
+  and connections only to the bridge (the model is reached through it).
 - **The server has limits of its own:** a connection idle for 30s is dropped, at most
   16 are served at once, and a body that is chunked, has no length or is over 256 KB
   is refused and its connection closed, so its bytes are never read as a request.
@@ -510,7 +553,7 @@ In a terminal, with no window open:
 ```sh
 node fix.js --repo /Users/you/code/thing --goal "make the tests pass"
 node fix.js --repo /Users/you/code/thing --suite python-suite --diff
-node fix.js --repo /Users/you/code/thing --model llama3.1:latest --turns 6
+node fix.js --repo /Users/you/code/thing --turns 6   # --model <id> overrides model.config.json
 ```
 
 Exit status is 0 when the suite ends green, 1 when it does not, 2 on bad usage.
@@ -688,7 +731,8 @@ Several tests fail if any of that erodes back.
 | `tornado.js` | the simulation: agents, traits, spawn/cull economics, coaching, the epoch loop. No DOM, no clock, no globals — it exports `Tornado`. |
 | `stage.js` | the canvas: the camera and the funnel renderer. Reads the run and the layout state; draws. |
 | `bridge.js` | the hands: the tool registry and the client that talks to the bridge, including loading, listing and saving runs. The only file that fetches it, and it talks to whichever bridge served the page. |
-| `model.js` | the local model: the one Ollama client. Refines a brief by adding sub-steps under its leaves (never flattening what you typed), and proposes arguments. The only file that talks to Ollama. |
+| `model.js` | the model client: asks the bridge's `/api/model/chat`, which forwards to the OpenAI-compatible endpoint in `model.config.json`. Refines a brief by adding sub-steps under its leaves (never flattening what you typed), and proposes arguments. The only file in the page that asks the model. |
+| `model.config.json` | the one model setting: endpoint, model id, and the *name* of the env var holding the key. |
 | `plan.js` | the plan: the brief's leaves, proposing their arguments, running them, resuming and recording them. Owns `plan` and the queue of saves behind it. |
 | `loop.js` | the repair loop: the model in the loop, the turn and write bounds, the confinement to the scratch copy, and the delta. No DOM, no clock, no network of its own — `callModel` and `callTool` are handed in. |
 | `fix.js` | the same loop from a terminal, with no window open. Exit 0 when the suite ends green. |

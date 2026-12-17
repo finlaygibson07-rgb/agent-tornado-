@@ -119,8 +119,8 @@ and the app will ask before every call.
 
 ```json
 {
-  "id": "ollama-status", "kind": "http", "name": "Check the local model",
-  "url": "http://127.0.0.1:11434/api/tags",
+  "id": "local-status", "kind": "http", "name": "Check a local service",
+  "url": "http://127.0.0.1:8080/status",
   "method": "GET",
   "args": {}
 }

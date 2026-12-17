@@ -1524,19 +1524,24 @@ test('a stalled lineage cannot spend credits it did not earn', () => {
 
 /* --- the untouched surface -------------------------------------------------- */
 
-test('keeps the optional Ollama path, loopback-only', () => {
+test('keeps the optional model path, through the bridge only', () => {
   assert.match(source, /async function decomposeBrief\(/);
   assert.match(source, /async function runBuild\(/);
-  assert.match(source, /const MODEL_URL = 'http:\/\/127\.0\.0\.1:11434\/api\/chat'/);
-  // one client: the model's address appears in model.js and nowhere else
+  assert.match(source, /const MODEL_PATH = '\/api\/model\/chat'/);
+  // one client: the model route appears in model.js and nowhere else in the page
   for (const file of ['app.js', 'plan.js', 'bridge.js', 'panels.js', 'stage.js']) {
-    assert.ok(!readWorkspaceFile(file).includes('11434'), `${file} talks to Ollama on its own`);
+    assert.ok(!readWorkspaceFile(file).includes('/api/model/chat'), `${file} talks to the model on its own`);
   }
-  // the page names Ollama once, in its CSP, as the one place it may connect besides the bridge
-  const named = readWorkspaceFile('index.html').match(/[^\n]*11434[^\n]*/g) || [];
-  assert.equal(named.length, 1);
-  assert.match(named[0], /Content-Security-Policy[^>]*connect-src 'self' http:\/\/127\.0\.0\.1:11434/);
-  assert.match(html, /qwen2\.5:14b/);
+  // no local model anywhere, and the page may connect to its own bridge alone:
+  // the API key lives in the bridge, never in the page
+  for (const file of ['index.html', 'model.js', 'app.js', 'fix.js', 'hands.py', 'tools/dev.json']) {
+    assert.ok(!/11434|ollama/i.test(readWorkspaceFile(file)), `${file} still names Ollama`);
+  }
+  assert.match(readWorkspaceFile('index.html'), /Content-Security-Policy[^>]*connect-src 'self';/);
+  // the model is named in one place, and no key is ever written there
+  const config = JSON.parse(readWorkspaceFile('model.config.json'));
+  assert.ok(config.model && config.apiKeyEnv && /^(https:\/\/|http:\/\/127\.0\.0\.1[:/])/.test(config.baseUrl));
+  assert.ok(!/sk-[A-Za-z0-9]/.test(readWorkspaceFile('model.config.json')), 'a key was committed');
   assert.match(html, /id="use-llm"/);
   assert.match(html, /id="model"/);
   assert.match(source, /state\.history\.unshift/);
@@ -1547,7 +1552,7 @@ test('keeps the optional Ollama path, loopback-only', () => {
 });
 
 test('a build with the model offline still produces a crew', async () => {
-  const fresh = loadSim(); // harness fetch rejects, exactly like an offline Ollama
+  const fresh = loadSim(); // harness fetch rejects, exactly like an unreachable model
   const out = await fresh.run(`(function () {
     ui.$useLlm.checked = true;
     ui.$prompt.value = 'design a checkout flow; add retry guards';
@@ -1802,12 +1807,12 @@ test('a dry run never carries a confirmation', async () => {
 /* --- a value the model chose is read before it runs ---------------------------- */
 
 const LS = { id: 'list-dir', matches: ['list'], args: { path: { type: 'path', required: true } } };
-const modelReply = content => ({ ok: true, status: 200, json: () => Promise.resolve({ message: { content: JSON.stringify(content) } }) });
+const modelReply = content => ({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: { content: JSON.stringify(content) } }] }) });
 
 function withModel(stub, reply) {
   const calls = [];
   const fetch = (url, init) => {
-    if (String(url).includes('11434')) { calls.push(JSON.parse(init.body)); return Promise.resolve(reply(JSON.parse(init.body))); }
+    if (String(url).includes('/api/model/chat')) { calls.push(JSON.parse(init.body)); return Promise.resolve(reply(JSON.parse(init.body))); }
     return stub.fetch(url, init);
   };
   return { fetch, calls };
@@ -1821,7 +1826,7 @@ test('a model-proposed argument asks before a harmless hand runs', async () => {
   const out = await page.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('test/model:free');
     const before = { args: { ...plan[0].args }, proposed: [...plan[0].proposed] };
     globalThis.__asked = [];
     confirmStep = (step, tool) => { globalThis.__asked.push(tool.id); return Promise.resolve('run'); };
@@ -1835,7 +1840,7 @@ test('a model-proposed argument asks before a harmless hand runs', async () => {
   assert.deepEqual(toHost(out.after), [], 'an approved value still counts as unread');
   assert.equal(out.state, 'ok');
   assert.deepEqual(confirmsSent(bridge), [true]);
-  assert.ok(model.calls[0].format && typeof model.calls[0].format === 'object', 'the reply was not constrained by a schema');
+  assert.equal(model.calls[0].response_format && model.calls[0].response_format.type, 'json_schema', 'the reply was not constrained by a schema');
 });
 
 test('typing over a proposed value makes it yours', async () => {
@@ -1846,7 +1851,7 @@ test('typing over a proposed value makes it yours', async () => {
   const out = await page.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('test/model:free');
     renderPlan();
     const input = $('plan').children[0].querySelector('input');
     input.value = '/Users/x/other';
@@ -1868,7 +1873,7 @@ test('a resumed run still knows which values were the model\'s', async () => {
   await first.run(`(async function () {
     tools.list = [${JSON.stringify(LS)}];
     build('list the repo', null, 'test');
-    await proposePlan('qwen2.5:14b');
+    await proposePlan('test/model:free');
   })()`);
   assert.deepEqual(toHost(bridge.record.plan[0].proposed), ['path']);
   const second = loadSim({ fetch: bridge.fetch });
@@ -1906,7 +1911,7 @@ const TYPED = 'repair the tornado\n  audit the parser indentation\n  tune the ec
 
 test('ticking the model keeps the typed nesting and only deepens it', async () => {
   // Regression guard: the model path used to ask for a flat list of roles, and a
-  // live qwen2.5:14b asked for a whole outline promoted typed children to roots.
+  // live model asked for a whole outline promoted typed children to roots.
   const model = withModel({ fetch: () => Promise.reject(new Error('offline')) }, () => modelReply({ expand: [
     { index: 1, steps: ['read the parser', 'check tabs and spaces', 'write a failing case'] },
     { index: 2, steps: ['only one'] },
@@ -1916,7 +1921,7 @@ test('ticking the model keeps the typed nesting and only deepens it', async () =
   await flush();
   const out = await page.run(`(async function () {
     ui.$useLlm.checked = true;
-    ui.$model.value = 'qwen2.5:14b';
+    ui.$model.value = 'test/model:free';
     await runBuild(${JSON.stringify(TYPED)});
     const shape = nodes => nodes.map(n => [n.clause, shape(n.children)]);
     return { tree: shape(tornado.tree), source: state.history[0].source, brief: tornado.brief };
@@ -1929,7 +1934,7 @@ test('ticking the model keeps the typed nesting and only deepens it', async () =
       ['tune the economics', [['check demand cooldown', []], ['check the cull', []]]]
     ]]
   ], 'the typed structure changed, or a one-step split was taken');
-  assert.equal(out.source, 'qwen2.5:14b');
+  assert.equal(out.source, 'test/model:free');
   assert.equal(model.calls[0].messages[1].content,
     '1. audit the parser indentation\n2. check demand cooldown\n3. check the cull', 'the model was shown something other than the leaves');
   // the brief on record is the refined outline, so a resume rebuilds it with no model
@@ -1949,24 +1954,24 @@ test('a model with nothing to add builds the typed brief locally', async () => {
   assert.equal(out.depth, 2);
 });
 
-test('an older Ollama that refuses a schema is asked again for plain JSON', async () => {
+test('a model that refuses a schema is asked again for a plain JSON object', async () => {
   let asked = 0;
   const model = withModel({ fetch: () => Promise.reject(new Error('offline')) }, body => {
     asked++;
-    if (typeof body.format === 'object') return { ok: false, status: 400, json: () => Promise.resolve({}) };
+    if (body.response_format && body.response_format.type === 'json_schema') return { ok: false, status: 400, json: () => Promise.resolve({}) };
     return modelReply({ expand: [{ index: 1, steps: ['list the files', 'read the readme'] }] });
   });
   const page = loadSim({ fetch: model.fetch });
   await flush();
   const source = await page.run(`(async function () {
     ui.$useLlm.checked = true;
-    ui.$model.value = 'qwen2.5:14b';
+    ui.$model.value = 'test/model:free';
     await runBuild('inspect the repo');
     return state.history[0].source;
   })()`);
   assert.equal(asked, 2);
-  assert.equal(model.calls[1].format, 'json');
-  assert.equal(source, 'qwen2.5:14b');
+  assert.deepEqual(model.calls[1].response_format, { type: 'json_object' });
+  assert.equal(source, 'test/model:free');
 });
 
 test('the page talks to the bridge that served it', () => {
@@ -2685,7 +2690,7 @@ test('fix.js can be required without running, and parses what it documents', () 
   assert.equal(flags.turns, 4);
   assert.equal(flags.diff, true);
   assert.equal(flags.token, 't');
-  assert.equal(flags.model, 'qwen2.5:14b');
+  assert.equal(flags.model, '', 'fix.js picked its own model instead of model.config.json');
   assert.throws(() => fix.parse(['--nope']), /unknown option/);
   for (const flag of ['--yes', '--timeout', '--token', '--diff', '--turns']) assert.ok(fix.USAGE.includes(flag), flag + ' is not documented');
   assert.equal(fix.bridgeToken('http://127.0.0.1:8800', 'given'), 'given');
@@ -2712,4 +2717,33 @@ test('fix.js talks to the bridge with the token and makes the page\'s own record
   } finally {
     globalThis.fetch = real;
   }
+});
+
+test('the loop transcript is sent in the OpenAI dialect, each result tied to its call', async () => {
+  const vm = require('node:vm');
+  const sent = [];
+  const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout, JSON, Promise, Error, Number, Math, String, Array, Object,
+    fetch: (url, init) => {
+      sent.push({ url: String(url), body: JSON.parse(init.body) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ choices: [{ message: {
+        content: '', tool_calls: [{ id: 'x', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }]
+      } }] }) });
+    }
+  });
+  vm.runInContext(readWorkspaceFile('model.js'), context);
+  const reply = await context.chatWithTools('', [
+    { role: 'system', content: 's' }, { role: 'user', content: 'u' },
+    { role: 'assistant', content: '', tool_calls: [{ function: { name: 'list_files', arguments: { path: '.' } } },
+      { function: { name: 'run_tests', arguments: {} } }] },
+    { role: 'tool', tool_name: 'list_files', content: 'a.js' },
+    { role: 'tool', tool_name: 'run_tests', content: 'ok' }
+  ], [], 1000);
+  assert.equal(sent[0].url, '/api/model/chat');
+  assert.equal(sent[0].body.model, null, 'the page picked a model instead of model.config.json');
+  const [, , asked, first, second] = sent[0].body.messages;
+  assert.equal(asked.tool_calls[0].function.arguments, '{"path":"."}');
+  assert.equal(first.tool_call_id, asked.tool_calls[0].id);
+  assert.equal(second.tool_call_id, asked.tool_calls[1].id);
+  assert.deepEqual(JSON.parse(JSON.stringify(reply.toolCalls)), [{ name: 'read_file', args: { path: 'a.js' } }]);
 });

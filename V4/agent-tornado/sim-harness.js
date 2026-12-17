@@ -397,7 +397,8 @@ function makeContext(sources, html, options = {}) {
     performance: { now: () => 0 },
     setTimeout: () => 0, clearTimeout: () => {},
     setInterval: () => 0, clearInterval: () => {},
-    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    // a signal that can be listened to (model.js forwards a Stop to its own deadline) but never fires
+    AbortController: class { constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; } abort() {} },
     // A test can stand a bridge in front of the page (`options.fetch`), which is
     // how a run that is saved, reloaded and resumed gets exercised for real.
     fetch: options.fetch || (() => Promise.reject(new Error('offline'))),

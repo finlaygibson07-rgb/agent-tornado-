@@ -205,14 +205,14 @@ async function runBuild(text) {
   let source = 'local';
   try {
     if (ui.$useLlm.checked) {
-      setStatus(`asking ${ui.$model.value}…`);
+      setStatus(`asking ${modelLabel()}…`);
       // the model answers with an outline, which is built like a typed one
-      brief = await decomposeBrief(text, ui.$model.value);
-      source = ui.$model.value;
+      brief = await decomposeBrief(text, currentModel());
+      source = modelLabel();
     }
     build(brief, null, source);
   } catch (error) {
-    setStatus(error.name === 'AbortError' ? 'Ollama timed out · built locally' : error.message + ' · built locally');
+    setStatus(error.name === 'AbortError' ? 'the model timed out · built locally' : error.message + ' · built locally');
     build(text, null, 'local fallback');
   } finally {
     state.building = false;
@@ -520,7 +520,21 @@ const ui = {
   $useLlm: null, $model: null, $selected: $('selected')
 };
 
-function currentModel() { return ui.$model ? ui.$model.value : 'qwen2.5:14b'; }
+/* The model is chosen once, in model.config.json, and read from the bridge;
+   '' means "whatever that file names", so the page never picks its own. */
+function currentModel() { return ui.$model ? ui.$model.value : ''; }
+function modelLabel() { return currentModel() || 'the model'; }
+async function loadModelName() {
+  if (!ui.$model) return;
+  try {
+    const response = await bridgeFetch('/api/model');
+    const info = await response.json();
+    if (!info || !info.ok || !info.model) return;
+    ui.$model.replaceChildren(el('option', { value: info.model, text: info.model }));
+    ui.$model.value = info.model;
+    if (!info.keySet) logEvent('hand', `no API key: set ${info.apiKeyEnv} before launching to use the model`);
+  } catch (error) { /* bridge offline: the select keeps its placeholder */ }
+}
 
 function submitComposer() {
   const text = ui.$prompt.value.trim();
@@ -1069,7 +1083,6 @@ function restoreUi() {
   if (saved.tab) setTab(saved.tab);
   if (typeof saved.speedIndex === 'number') setSpeedIndex(saved.speedIndex);
   if (ui.$useLlm && saved.useLlm) ui.$useLlm.checked = true;
-  if (ui.$model && saved.model) ui.$model.value = saved.model;
   if (saved.brief && ui.$prompt) ui.$prompt.placeholder = saved.brief.slice(0, 70);
 }
 
@@ -1091,6 +1104,7 @@ function boot() {
       // come back with no hands bound to it.
       await tools.rescan();
       fillFixSuites();
+      await loadModelName();
       logEvent('hand', `bridge online · ${health.tools} tools · ${health.toolsDir}`);
       await resumeRun();
       await refreshSavedRuns();

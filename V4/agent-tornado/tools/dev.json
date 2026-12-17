@@ -35,17 +35,6 @@
           "description": "Absolute path to the .test.js file to run."
         }
       }
-    },
-    {
-      "id": "ollama-status",
-      "name": "Check the local model",
-      "kind": "http",
-      "description": "Ask the local Ollama which models are installed. Pinned to loopback -- a manifest cannot be pointed at a remote host by a request.",
-      "matches": ["model", "ollama", "llm", "brain", "think", "cognition"],
-      "url": "http://127.0.0.1:11434/api/tags",
-      "method": "GET",
-      "timeout": 10,
-      "args": {}
     }
   ]
 }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:11434; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>agent tornado</title>
 <style>
   /* Direction: Swiss instrument panel on 1-bit phosphor.
@@ -232,10 +232,9 @@
       <select id="speed" aria-label="Run speed"></select>
       <button id="pause" type="button">pause</button>
       <button id="reset" type="button">reset</button>
-      <label class="toggle" for="use-llm"><input id="use-llm" type="checkbox"> <span class="label">ollama</span></label>
-      <select id="model" aria-label="Ollama model">
-        <option value="qwen2.5:14b">qwen2.5:14b</option>
-        <option value="llama3.1:latest">llama3.1:latest</option>
+      <label class="toggle" for="use-llm"><input id="use-llm" type="checkbox"> <span class="label">model</span></label>
+      <select id="model" aria-label="Cloud model (set in model.config.json)" title="Set in model.config.json">
+        <option value="">cloud model</option>
       </select>
       <button id="toggle-rail" type="button" title="Toggle telemetry rail (⌘B)">rail</button>
       <button id="toggle-panel" type="button" title="Toggle side panel (⌘J)">panel</button>

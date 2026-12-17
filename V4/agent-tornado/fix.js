@@ -5,7 +5,7 @@
  * before a single pixel of UI exists, and can still be run when the window is not
  * open. It owns no decisions: the copy, the turns, the refusals and the stopping
  * rules are all loop.js. What lives here is the two adapters -- one to the bridge
- * that holds the hands, one to Ollama -- and the printing.
+ * that holds the hands, one to the model (through the bridge) -- and the printing.
  *
  *   node fix.js --repo /Users/you/code/thing
  *   node fix.js --repo … --goal "make the tests pass" --suite run-suite
@@ -35,7 +35,7 @@ const USAGE = `fix.js — repair a repo in a scratch copy
   --repo <path>     the repository to copy and fix                (required)
   --goal <text>     what the loop is trying to achieve
   --suite <hand>    the test hand to run: run-suite | python-suite  (default run-suite)
-  --model <name>    the Ollama model                                (default qwen2.5:14b)
+  --model <name>    override the model in model.config.json         (default: that file's)
   --bridge <url>    the bridge that holds the hands                 (default http://127.0.0.1:8800)
   --work <path>     the scratch root, $HOME allowed                 (default $HOME/Documents/agent-tornado/work)
   --turns <n>       model calls before the loop gives up            (default 12)
@@ -49,7 +49,7 @@ const USAGE = `fix.js — repair a repo in a scratch copy
 `;
 
 function parse(argv) {
-  const flags = { suite: 'run-suite', model: 'qwen2.5:14b', bridge: 'http://127.0.0.1:8800', work: Loop.WORK_ROOT };
+  const flags = { suite: 'run-suite', model: '', bridge: 'http://127.0.0.1:8800', work: Loop.WORK_ROOT };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     const value = () => argv[++i];
@@ -126,10 +126,10 @@ function bridgeTool(base, token) {
 
 /* model.js, run in a bare context: the same client the page uses, with the two
    things it reaches for supplied. Nothing else of the page is loaded. */
-function loadModelClient() {
+function loadModelClient(bridgeFetch) {
   const code = fs.readFileSync(path.join(APP, 'model.js'), 'utf8');
   const context = vm.createContext({
-    fetch, AbortController, setTimeout, clearTimeout,
+    bridgeFetch, AbortController, setTimeout, clearTimeout,
     console, JSON, Date, Promise, Math, Object, Array, String, Number, Error
   });
   vm.runInContext(code, context, { filename: 'agent-tornado/model.js' });
@@ -194,7 +194,27 @@ async function main() {
   }
 
   const consent = await askLeave(flags);
-  const client = loadModelClient();
+  /* The model is asked through the bridge, which holds the API key: the same
+     route the page uses, with the same token as the hands. */
+  const client = loadModelClient(async (route, init = {}) => {
+    const { timeout = 180000, signal, ...rest } = init;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const forward = () => controller.abort();
+    if (signal) signal.aborted ? controller.abort() : signal.addEventListener('abort', forward, { once: true });
+    try {
+      return await fetch(base + route, Object.assign({}, rest, {
+        headers: Object.assign({}, rest.headers, { 'X-Tornado-Token': token }), signal: controller.signal }));
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        throw new Error(signal && signal.aborted ? 'stopped' : `the bridge did not answer within ${Math.round(timeout / 1000)}s`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', forward);
+    }
+  });
   // ctrl-c stops the run the way the fix tab's Stop does: the call in flight is
   // aborted, the loop ends, and the delta still says what the copy holds
   const abort = new AbortController();
@@ -221,7 +241,7 @@ async function main() {
   });
 
   say('repo   ' + flags.repo);
-  say('suite  ' + flags.suite + ' · model ' + flags.model + ' · at most ' + (flags.turns || Loop.MAX_TURNS) + ' turns');
+  say('suite  ' + flags.suite + ' · model ' + (flags.model || 'from model.config.json') + ' · at most ' + (flags.turns || Loop.MAX_TURNS) + ' turns');
   say('leave  ' + (consent ? 'may write in the copy and test' : 'read and test only — no writes'));
 
   const onInterrupt = () => {

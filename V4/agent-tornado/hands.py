@@ -131,10 +131,11 @@ TMP_GRACE = 60.0
 
 # The page's Content-Security-Policy, sent as a header with every HTML file and
 # repeated in index.html. Scripts come only from this bridge, never inline; the
-# page talks only to this bridge and to Ollama on loopback; nothing is framed,
-# posted elsewhere or loaded as a plugin.
+# page talks only to this bridge (the model is reached through it, so the API
+# key never enters the page); nothing is framed, posted elsewhere or loaded as
+# a plugin.
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-       "img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:11434; "
+       "img-src 'self' data: blob:; connect-src 'self'; "
        "object-src 'none'; base-uri 'none'; form-action 'none'")
 
 # What a shell hand inherits from the bridge's environment, and nothing more.
@@ -152,6 +153,87 @@ ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 # never sends to a server -- so another user on this machine, or a page in some
 # other tab, cannot learn it by asking the bridge.
 TOKEN_HEADER = "X-Tornado-Token"
+
+# ---- the model -------------------------------------------------------------- #
+# The model is a cloud endpoint that speaks the OpenAI chat-completions dialect
+# (OpenRouter by default). Which one is chosen in model.config.json -- the one
+# setting -- and the API key is read from the environment variable that file
+# names, never from a file in the repo. The page and fix.js reach the model only
+# through /api/model/chat, so the key stays in this process.
+MODEL_CONFIG = "model.config.json"
+MODEL_DEFAULTS = {"baseUrl": "https://openrouter.ai/api/v1", "model": "",
+                  "apiKeyEnv": "OPENROUTER_API_KEY", "timeoutSeconds": 180}
+# a repair-loop transcript is a dozen turns of tool output, so it gets more room
+MODEL_MAX_BODY = 2 * 1024 * 1024
+# the only fields of a request that are passed on; the rest is ignored
+MODEL_FIELDS = ("messages", "tools", "response_format", "temperature")
+
+
+def load_model_config(root: Path) -> dict:
+    config = dict(MODEL_DEFAULTS)
+    path = root / MODEL_CONFIG
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ToolError(f"{MODEL_CONFIG} is not valid JSON: {exc}")
+        if isinstance(loaded, dict):
+            config.update({k: v for k, v in loaded.items() if k in MODEL_DEFAULTS})
+    # environment overrides, for a one-off run without editing the file
+    if os.environ.get("TORNADO_MODEL"):
+        config["model"] = os.environ["TORNADO_MODEL"]
+    base = str(config["baseUrl"]).rstrip("/")
+    # https anywhere; plain http only to a gateway on this machine (FreeLLMAPI,
+    # LiteLLM...), where nothing crosses the network unencrypted
+    parsed = urlparse(base)
+    local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if parsed.scheme != "https" and not local:
+        raise ToolError(f"{MODEL_CONFIG}: baseUrl must be https, or http on 127.0.0.1")
+    config["baseUrl"] = base
+    return config
+
+
+def model_public(root: Path) -> dict:
+    """What the page may know about the model: never the key itself."""
+    try:
+        config = load_model_config(root)
+    except ToolError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "model": config["model"], "baseUrl": config["baseUrl"],
+            "apiKeyEnv": config["apiKeyEnv"], "keySet": bool(os.environ.get(config["apiKeyEnv"]))}
+
+
+def model_chat(root: Path, payload: dict) -> dict:
+    """One chat-completions call, with the key added here. Raises ToolError."""
+    config = load_model_config(root)
+    key = os.environ.get(str(config["apiKeyEnv"]), "")
+    if not key:
+        raise ToolError(f"no API key: set {config['apiKeyEnv']} in the environment the bridge "
+                        "is started from (it is never read from a file in the repo)")
+    model = str(payload.get("model") or config["model"])
+    if not model:
+        raise ToolError(f"no model named in {MODEL_CONFIG}")
+    body = {k: payload[k] for k in MODEL_FIELDS if payload.get(k) is not None}
+    body.update({"model": model, "stream": False})
+    request = urllib.request.Request(
+        config["baseUrl"] + "/chat/completions", data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                 "X-Title": "agent tornado"})
+    timeout = float(config.get("timeoutSeconds") or 180)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return {"status": response.status, "body": json.loads(response.read().decode("utf-8"))}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")[:2000]
+        try:
+            detail = json.loads(raw)
+        except ValueError:
+            detail = {"error": {"message": raw}}
+        return {"status": exc.code, "body": detail}
+    except (socket.timeout, TimeoutError):
+        raise ToolError(f"the model took longer than {int(timeout)}s to answer")
+    except urllib.error.URLError as exc:
+        raise ToolError(f"the model endpoint could not be reached: {exc.reason}")
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -1651,7 +1733,7 @@ def make_handler(bridge: Bridge, verbose: bool = False):
                             "with ./launch.command (or python3 hands.py --start --open).")
             return False
 
-        def _body(self) -> dict:
+        def _body(self, limit: int = MAX_BODY) -> dict:
             # Any body this cannot read exactly is a reason to end the connection:
             # left in the socket, its bytes would be read as the next request.
             if self.headers.get("Transfer-Encoding"):
@@ -1664,7 +1746,7 @@ def make_handler(bridge: Bridge, verbose: bool = False):
                 raise ToolError("bad Content-Length")
             if length <= 0:
                 return {}
-            if length > MAX_BODY:
+            if length > limit:
                 self.close_connection = True
                 raise ToolError("request body too large")
             raw = self.rfile.read(length)
@@ -1722,6 +1804,8 @@ def make_handler(bridge: Bridge, verbose: bool = False):
                 return self._send(200, {"ok": True, "record": record})
             if route == "/api/runs":
                 return self._send(200, {"ok": True, "runs": bridge.runs.summaries()})
+            if route == "/api/model":
+                return self._send(200, model_public(bridge.root))
             if route.startswith("/api/"):
                 return self._fail(404, "no such endpoint")
             return self._static(route)
@@ -1731,9 +1815,21 @@ def make_handler(bridge: Bridge, verbose: bool = False):
                 return
             route = urlparse(self.path).path
             try:
-                payload = self._body()
+                payload = self._body(MODEL_MAX_BODY if route == "/api/model/chat" else MAX_BODY)
             except ToolError as exc:
                 return self._fail(400, str(exc))
+
+            if route == "/api/model/chat":
+                started = time.monotonic()
+                try:
+                    answer = model_chat(bridge.root, payload)
+                except ToolError as exc:
+                    bridge.audit.write({"event": "model", "ok": False, "error": str(exc)[:300]})
+                    return self._fail(502, str(exc))
+                # the prompt and the key are never written to the audit log
+                bridge.audit.write({"event": "model", "ok": answer["status"] < 400, "status": answer["status"],
+                                    "ms": int((time.monotonic() - started) * 1000)})
+                return self._send(answer["status"], answer["body"])
 
             if route == "/api/reload":
                 bridge.reload()

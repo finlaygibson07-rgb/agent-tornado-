@@ -2028,5 +2028,77 @@ class LifecycleTest(unittest.TestCase):
         self.assertIsNone(served["appWindowIdle"], "no window has polled, but the health route says otherwise")
 
 
+class ModelProxyTests(unittest.TestCase):
+    """The cloud model: one config setting, a key from the environment only."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.saved = {k: os.environ.pop(k, None) for k in ("TEST_MODEL_KEY", "TORNADO_MODEL")}
+        self.addCleanup(lambda: [os.environ.__setitem__(k, v) for k, v in self.saved.items() if v is not None])
+        (self.root / hands.MODEL_CONFIG).write_text(json.dumps({
+            "baseUrl": "https://example.invalid/v1/", "model": "vendor/some-model:free",
+            "apiKeyEnv": "TEST_MODEL_KEY", "timeoutSeconds": 5}))
+
+    def test_the_repo_config_names_a_model_and_no_key(self):
+        config = hands.load_model_config(Path(hands.__file__).resolve().parent)
+        self.assertTrue(config["model"])
+        self.assertRegex(config["baseUrl"], r"^(https://|http://127\.0\.0\.1[:/])")
+        text = (Path(hands.__file__).resolve().parent / hands.MODEL_CONFIG).read_text()
+        self.assertNotRegex(text, r"sk-[A-Za-z0-9]", "an API key was written into the config")
+
+    def test_config_is_read_and_the_url_normalised(self):
+        config = hands.load_model_config(self.root)
+        self.assertEqual(config["model"], "vendor/some-model:free")
+        self.assertEqual(config["baseUrl"], "https://example.invalid/v1")
+        os.environ["TORNADO_MODEL"] = "other/model:free"
+        self.assertEqual(hands.load_model_config(self.root)["model"], "other/model:free")
+
+    def test_plain_http_endpoint_is_refused_unless_on_loopback(self):
+        for bad in ("http://example.invalid/v1", "http://127.0.0.1.example.com/v1", "ftp://127.0.0.1/v1"):
+            (self.root / hands.MODEL_CONFIG).write_text(json.dumps({"baseUrl": bad}))
+            with self.assertRaises(hands.ToolError, msg=bad):
+                hands.load_model_config(self.root)
+        for good in ("http://127.0.0.1:3001/v1", "http://localhost:3001/v1"):
+            (self.root / hands.MODEL_CONFIG).write_text(json.dumps({"baseUrl": good}))
+            self.assertEqual(hands.load_model_config(self.root)["baseUrl"], good)
+
+    def test_public_view_never_carries_the_key(self):
+        os.environ["TEST_MODEL_KEY"] = "secret-value-123"
+        public = hands.model_public(self.root)
+        self.assertTrue(public["keySet"])
+        self.assertNotIn("secret-value-123", json.dumps(public))
+
+    def test_missing_key_is_named_not_sent(self):
+        with self.assertRaisesRegex(hands.ToolError, "TEST_MODEL_KEY"):
+            hands.model_chat(self.root, {"messages": []})
+
+    def test_key_goes_in_the_header_and_only_known_fields_are_forwarded(self):
+        os.environ["TEST_MODEL_KEY"] = "secret-value-123"
+        seen = {}
+
+        class Reply:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def read(self): return b'{"choices": []}'
+
+        def fake_urlopen(request, timeout):
+            seen["url"], seen["auth"] = request.full_url, request.get_header("Authorization")
+            seen["body"] = json.loads(request.data.decode())
+            return Reply()
+
+        original = hands.urllib.request.urlopen
+        hands.urllib.request.urlopen = fake_urlopen
+        self.addCleanup(setattr, hands.urllib.request, "urlopen", original)
+        answer = hands.model_chat(self.root, {"messages": [{"role": "user", "content": "hi"}],
+                                              "model": None, "apiKey": "nope", "baseUrl": "https://evil"})
+        self.assertEqual(answer["status"], 200)
+        self.assertEqual(seen["url"], "https://example.invalid/v1/chat/completions")
+        self.assertEqual(seen["auth"], "Bearer secret-value-123")
+        self.assertEqual(seen["body"]["model"], "vendor/some-model:free")
+        self.assertEqual(set(seen["body"]), {"messages", "model", "stream"})
+
+
 if __name__ == "__main__":
     unittest.main()
