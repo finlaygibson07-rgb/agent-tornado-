@@ -2028,5 +2028,32 @@ class LifecycleTest(unittest.TestCase):
         self.assertIsNone(served["appWindowIdle"], "no window has polled, but the health route says otherwise")
 
 
+
+class LightOnTheMac(unittest.TestCase):
+    def test_shell_hands_run_at_low_priority(self):
+        code, out = hands.run_shell(["/bin/sh", "-c", "ps -o nice= -p $$"], None, 5.0, {"PATH": "/usr/bin:/bin"})
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(int(out.strip()), hands.SHELL_NICE)
+
+    def test_shell_hands_run_one_at_a_time(self):
+        spans = []
+        def go():
+            t0 = time.monotonic()
+            hands.run_shell(["/bin/sleep", "0.3"], None, 5.0, {"PATH": "/usr/bin:/bin"})
+            spans.append((t0, time.monotonic()))
+        threads = [threading.Thread(target=go) for _ in range(2)]
+        t0 = time.monotonic()
+        for th in threads: th.start()
+        for th in threads: th.join()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.58)
+
+    def test_waiting_for_a_slot_counts_against_the_deadline(self):
+        hands.SHELL_SLOTS.acquire()
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                hands.run_shell(["/bin/echo", "hi"], None, 0.2, {"PATH": "/usr/bin:/bin"})
+        finally:
+            hands.SHELL_SLOTS.release()
+
 if __name__ == "__main__":
     unittest.main()

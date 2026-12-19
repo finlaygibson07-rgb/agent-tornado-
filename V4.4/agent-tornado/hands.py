@@ -669,7 +669,33 @@ def shell_env(tool: Tool) -> dict:
     return {name: value for name, value in os.environ.items() if name in names}
 
 
+# Light on the Mac: shell hands run at low priority (TORNADO_NICE, default 10)
+# and one at a time (TORNADO_SHELL_SLOTS, default 1). A hand waiting for a slot
+# counts that wait against its own timeout, so a queue never hangs a run.
+SHELL_NICE = max(0, min(19, int(os.environ.get("TORNADO_NICE", "10") or 10)))
+SHELL_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("TORNADO_SHELL_SLOTS", "1") or 1)))
+
+
+def _lower_priority() -> None:
+    try:
+        os.nice(SHELL_NICE)
+    except OSError:
+        pass
+
+
 def run_shell(argv: list, cwd, timeout: float, env: dict) -> tuple:
+    """Run argv at low priority, one at a time, with its own deadline (see SHELL_SLOTS)."""
+    started = time.monotonic()
+    if not SHELL_SLOTS.acquire(timeout=timeout):
+        raise subprocess.TimeoutExpired(argv, timeout)
+    try:
+        left = max(0.1, timeout - (time.monotonic() - started))
+        return _run_shell_now(argv, cwd, left, env)
+    finally:
+        SHELL_SLOTS.release()
+
+
+def _run_shell_now(argv: list, cwd, timeout: float, env: dict) -> tuple:
     """Run argv in its own process group, so a timeout takes the whole tree down.
 
     A test runner starts workers of its own; killing only the direct child would
@@ -679,7 +705,7 @@ def run_shell(argv: list, cwd, timeout: float, env: dict) -> tuple:
     proc = subprocess.Popen(  # noqa: S603 - argv comes from the manifest, never the request
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, errors="replace", start_new_session=True,
+        text=True, errors="replace", start_new_session=True, preexec_fn=_lower_priority,
     )
     try:
         output, _ = proc.communicate(timeout=timeout)
