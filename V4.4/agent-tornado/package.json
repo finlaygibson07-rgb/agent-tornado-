@@ -7,7 +7,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "test": "npm run test:js && npm run test:py",
-    "test:js": "node --test tornado-behavior.test.js",
+    "test:js": "node --test tornado-behavior.test.js ../../tools/improve.test.js",
     "test:py": "python3 -m unittest test_hands",
     "check": "python3 hands.py --check"
   }
