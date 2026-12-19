@@ -785,8 +785,10 @@
         const infoResponse = await fetch(base + '/api/model', { cache: 'no-store', headers: { 'X-Tornado-Token': token } });
         const info = infoResponse.ok ? await infoResponse.json() : null;
         if (info && info.ok && !info.keySet) {
-          process.stderr.write('no model key: set ' + info.apiKeyEnv + '\n');
-          return 3;
+          /* Don't just die: say once how to set the key, then do the part that
+             needs no model -- run the suite on the repo and report it. */
+          process.stderr.write(keyHelp(info.apiKeyEnv) + '\n');
+          return await scriptedFallback({ flags, base, token, callTool, say, available });
         }
       } catch (error) { /* the bridge check above already passed; a missing /api/model is not fatal */ }
     }
@@ -900,7 +902,8 @@
     runTree, freezeTree, makeBudget, normaliseLimits, fallbackSummary, siblingText,
     makeSnapshotter, isGateLeaf,
     parseCli, main, saveRecordToBridge, checkModelInstalled, USAGE, JUDGE_SCHEMA,
-    DEFAULT_RUN_LIMITS, RUN_KIND, SIBLING_LIMIT
+    DEFAULT_RUN_LIMITS, RUN_KIND, SIBLING_LIMIT,
+    keyHelp: (name) => keyHelp(name)
   };
 });
 
@@ -915,3 +918,31 @@ if (typeof require === 'function' && require.main === module) {
     process.exitCode = 1;
   });
 }
+
+/* One clear message on setting the model key, used wherever it is missing. */
+function keyHelp(name) {
+  const v = name || 'FREELLMAPI_KEY';
+  return 'no model key: ' + v + ' is not set. Set it once, then relaunch the tornado:\n'
+    + '  1. echo \'export ' + v + '=<your key>\' >> ~/.zshrc   (Terminal runs)\n'
+    + '  2. launchctl setenv ' + v + ' <your key>              (apps opened from Finder)\n'
+    + 'Running without the model: the suite only, no edits.';
+}
+
+/* No key: plan nothing, edit nothing -- run the repo's suite once through the
+   bridge and report it, so the run still tells you where things stand. */
+async function scriptedFallback({ flags, callTool, say }) {
+  const path = require('path'), fs = require('fs'), os = require('os');
+  const repo = flags.repo ? path.resolve(flags.repo) : path.resolve(__dirname, '..', 'fixtures', 'broken');
+  // the suite runs on a scratch copy, never on the repo itself
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tornado-scripted-'));
+  fs.cpSync(repo, scratch, { recursive: true, filter: src => !/(^|\/)\.git(\/|$)/.test(src) });
+  say('mode   scripted (no model key): run-suite on a scratch copy, no edits');
+  const record = await callTool('run-suite', { repo: scratch });
+  const r = record && record.result ? record.result : {};
+  const out = String(r.output || r.stdout || record.error || '').trim().split('\n').slice(-15).join('\n');
+  say(out);
+  say('blocked: every step that needs the model waits for the key (see above)');
+  if (flags.json) process.stdout.write(JSON.stringify({ ok: false, mode: 'scripted', reason: 'no model key', suite: record }) + '\n');
+  return 3;
+}
+

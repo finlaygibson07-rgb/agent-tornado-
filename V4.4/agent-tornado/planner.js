@@ -575,6 +575,7 @@
     let droppedHands = 0;
     let droppedClauses = 0;
     let failures = 0;
+    let noKey = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       let parsed;
       try {
@@ -582,6 +583,8 @@
       } catch (e) {
         failures++;
         log('planner attempt ' + (attempt + 1) + ' failed: ' + (e && e.message ? e.message : e));
+        // No key (401): asking again cannot help. Plan from the brief at once.
+        if (e && e.status === 401) { noKey = true; break; }
         continue;
       }
       const v = validateAnswer(parsed, knownHands);
@@ -699,6 +702,7 @@
         model: modelName,
         limits: lim,
         fallback,
+        noKey,
         typedOutline: hasStructure,
         droppedUnknownHands: droppedHands,
         droppedEmptyClauses: droppedClauses,

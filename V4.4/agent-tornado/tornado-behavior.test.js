@@ -3916,3 +3916,21 @@ test('v44: checkModelInstalled reports missing and present models', async () => 
     server.close();
   }
 });
+
+test('planner: no model key (401) plans from the brief at once, without a second ask', async () => {
+  const noKey = Object.assign(new Error('no model key: set FREELLMAPI_KEY'), { status: 401 });
+  const model = scriptedAsk([noKey, noKey]);
+  const { tree, meta } = await Planner.planTask(model, 'fix the mean so the tests pass', undefined, plannerDeps());
+  assert.equal(model.calls, 1);
+  assert.equal(meta.noKey, true);
+  assert.equal(meta.fallback, true);
+  assert.ok(tree.length > 0);
+});
+
+test('shred: the missing-key message names the variable and both ways to set it', () => {
+  const msg = require('./shred.js').keyHelp('FREELLMAPI_KEY');
+  assert.match(msg, /FREELLMAPI_KEY is not set/);
+  assert.match(msg, /~\/\.zshrc/);
+  assert.match(msg, /launchctl setenv FREELLMAPI_KEY/);
+  assert.doesNotMatch(msg, /sk-|[A-Za-z0-9]{32,}/);
+});

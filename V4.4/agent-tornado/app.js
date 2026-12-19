@@ -535,7 +535,7 @@ async function loadModelName() {
     if (!info || !info.ok || !info.model) return;
     ui.$model.replaceChildren(el('option', { value: info.model, text: info.model }));
     ui.$model.value = info.model;
-    if (!info.keySet) logEvent('hand', `no API key: set ${info.apiKeyEnv} before launching to use the model`);
+    if (!info.keySet) logEvent('hand', `no API key: ${info.apiKeyEnv} is not set. Add "export ${info.apiKeyEnv}=<key>" to ~/.zshrc and run "launchctl setenv ${info.apiKeyEnv} <key>", then relaunch. Until then only steps that need no model run.`);
   } catch (error) { /* bridge offline: the select keeps its placeholder */ }
 }
 
