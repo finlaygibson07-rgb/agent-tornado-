@@ -1,1 +1,5 @@
 .tornado/
+
+# Secrets and per-machine config copies: never in git
+.env
+*.bak.json

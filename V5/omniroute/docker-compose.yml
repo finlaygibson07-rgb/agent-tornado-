@@ -1,0 +1,20 @@
+# OmniRoute: the free-AI switching engine behind agent tornado.
+# Loopback only. Pinned version; change the tag to upgrade.
+services:
+  omniroute:
+    image: cheaperinference/omniroute:3.8.55
+    container_name: omniroute
+    restart: unless-stopped
+    stop_grace_period: 40s
+    env_file: .env
+    environment:
+      - DATA_DIR=/app/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:20128:20128"
+    volumes:
+      - omniroute-data:/app/data
+volumes:
+  omniroute-data:
+    name: omniroute-data

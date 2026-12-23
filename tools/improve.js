@@ -75,7 +75,7 @@ function proposals() {
 
 /* The reviewer gate. Copies the repo (tracked files only) to a temp dir, applies the
  * patch there, runs the tests. Accepted only on a clean apply and exit 0. */
-function gate(patchFile, { test = 'npm test --prefix V4.4/agent-tornado', repo = ROOT, signature: sig = null, timeoutMs = 20 * 60 * 1000 } = {}) {
+function gate(patchFile, { test = 'npm test --prefix V5/agent-tornado', repo = ROOT, signature: sig = null, timeoutMs = 20 * 60 * 1000 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tornado-gate-'));
   const verdict = { at: new Date().toISOString(), patch: path.resolve(patchFile), signature: sig, accepted: false, reason: '' };
   try {

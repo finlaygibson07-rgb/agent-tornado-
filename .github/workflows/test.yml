@@ -18,6 +18,9 @@ jobs:
       - name: agent tornado (V4)
         working-directory: V4/agent-tornado
         run: npm run test:js
+      - name: agent tornado (V5)
+        working-directory: V5/agent-tornado
+        run: npm run test:js
       - name: agent vortex
         run: node --test Projects/agent-vortex/channel-behavior.test.js
 
@@ -48,4 +51,10 @@ jobs:
         run: python hands.py --check
       - name: bridge tests
         working-directory: V4/agent-tornado
+        run: python -m unittest -v test_hands
+      - name: manifests (V5)
+        working-directory: V5/agent-tornado
+        run: python hands.py --check
+      - name: bridge tests (V5)
+        working-directory: V5/agent-tornado
         run: python -m unittest -v test_hands
