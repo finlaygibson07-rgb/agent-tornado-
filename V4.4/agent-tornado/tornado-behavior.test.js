@@ -1802,6 +1802,22 @@ test('a dry run never carries a confirmation', async () => {
   assert.deepEqual(confirmsSent(bridge), [false]);
 });
 
+test('a dry run leaves every step still to be executed', async () => {
+  const bridge = stubBridge({ tools: [ECHO] });
+  const page = loadSim({ fetch: bridge.fetch });
+  await flush();
+  const out = await page.run(`(async function () {
+    ${withEcho('')}build('echo one; echo two', null, 'test');
+    await runPlan(true);
+    const rehearsed = { states: plan.map(step => step.state), owed: pendingSteps().length };
+    await runPlan(false);
+    return { rehearsed, states: plan.map(step => step.state) };
+  })()`);
+  assert.deepEqual(toHost(out.rehearsed), { states: ['idle', 'idle'], owed: 2 }, 'a dry run settled a step it never ran');
+  assert.deepEqual(toHost(out.states), ['ok', 'ok']);
+  assert.equal(confirmsSent(bridge).length, 4, 'execute after a dry run sent nothing to the bridge');
+});
+
 /* --- a value the model chose is read before it runs ---------------------------- */
 
 const LS = { id: 'list-dir', matches: ['list'], args: { path: { type: 'path', required: true } } };
@@ -3615,7 +3631,7 @@ test('shred CLI: a spawned CLI plans, runs and saves one record to a stub /api/r
     assert.equal(record.version, 2);
     assert.equal(record.mode, 'shred');
     assert.equal(record.task, 'make the tests pass');
-    assert.equal(record.model, 'auto');
+    assert.equal(record.model, JSON.parse(readWorkspaceFile('model.config.json')).model);
     assert.equal(typeof record.at, 'string');
     assert.equal(record.done, true);
     assert.equal(record.stopReason, '');

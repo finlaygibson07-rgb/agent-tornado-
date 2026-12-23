@@ -189,8 +189,18 @@ def load_model_config(root: Path) -> dict:
     local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
     if parsed.scheme != "https" and not local:
         raise ToolError(f"{MODEL_CONFIG}: baseUrl must be https, or http on 127.0.0.1")
+    if not config["apiKeyEnv"] and not local:
+        raise ToolError(f"{MODEL_CONFIG}: apiKeyEnv may only be empty for a gateway on 127.0.0.1")
     config["baseUrl"] = base
     return config
+
+
+def model_key(config: dict) -> str:
+    """The key for this endpoint, or "" when it is missing. An empty apiKeyEnv
+    means a keyless gateway on this machine (load_model_config refuses it
+    anywhere else); it gets a placeholder, because the header must hold something."""
+    name = str(config["apiKeyEnv"] or "")
+    return os.environ.get(name, "") if name else "local"
 
 
 def model_public(root: Path) -> dict:
@@ -200,13 +210,13 @@ def model_public(root: Path) -> dict:
     except ToolError as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "model": config["model"], "baseUrl": config["baseUrl"],
-            "apiKeyEnv": config["apiKeyEnv"], "keySet": bool(os.environ.get(config["apiKeyEnv"]))}
+            "apiKeyEnv": config["apiKeyEnv"], "keySet": bool(model_key(config))}
 
 
 def model_chat(root: Path, payload: dict) -> dict:
     """One chat-completions call, with the key added here. Raises ToolError."""
     config = load_model_config(root)
-    key = os.environ.get(str(config["apiKeyEnv"]), "")
+    key = model_key(config)
     if not key:
         raise ToolError(f"no API key: set {config['apiKeyEnv']} in the environment the bridge "
                         "is started from (it is never read from a file in the repo)")

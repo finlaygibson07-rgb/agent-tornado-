@@ -2055,5 +2055,27 @@ class LightOnTheMac(unittest.TestCase):
         finally:
             hands.SHELL_SLOTS.release()
 
+class KeylessGateway(unittest.TestCase):
+    """An empty apiKeyEnv: no key needed, but only on this machine."""
+
+    def config(self, **over):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "model.config.json").write_text(json.dumps({"model": "auto", **over}), encoding="utf-8")
+        return root
+
+    def test_a_gateway_on_this_machine_may_need_no_key(self):
+        root = self.config(baseUrl="http://127.0.0.1:20128/v1", apiKeyEnv="")
+        self.assertTrue(hands.model_public(root)["keySet"])
+
+    def test_a_remote_endpoint_must_name_its_key(self):
+        root = self.config(baseUrl="https://example.com/v1", apiKeyEnv="")
+        self.assertFalse(hands.model_public(root)["ok"])
+
+    def test_a_named_key_that_is_not_set_still_counts_as_missing(self):
+        root = self.config(baseUrl="http://127.0.0.1:3001/v1", apiKeyEnv="TORNADO_TEST_UNSET_KEY")
+        self.assertFalse(hands.model_public(root)["keySet"])
+
+
 if __name__ == "__main__":
     unittest.main()

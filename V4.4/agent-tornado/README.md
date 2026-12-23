@@ -320,7 +320,8 @@ typed fields with the manifest's own descriptions as placeholders.
   runs**, even for a harmless hand. Typing over the value makes it yours and clears the
   mark. The mark survives a reload.
 - **dry run** — sends the plan to the bridge and gets back the exact argv that *would*
-  run. Nothing executes. This is the safe way to find out what a hand will do.
+  run. Nothing executes, and every step is still owed afterwards, so **execute** runs the
+  whole plan. This is the safe way to find out what a hand will do.
 - **execute** — actually runs it. Destructive hands stop and ask first, and you can
   answer *run it*, *skip*, *run all remaining* or *stop*. Only an answer you gave is
   sent to the bridge as `confirm`; a hand nobody approved is sent without it, so the

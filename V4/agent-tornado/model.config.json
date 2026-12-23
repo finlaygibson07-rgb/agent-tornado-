@@ -1,7 +1,7 @@
 {
-  "_comment": "The one place the model is chosen. Any OpenAI-compatible /chat/completions endpoint works: https anywhere, or http on 127.0.0.1. The API key is NEVER written here: it is read from the environment variable named in apiKeyEnv. Default: a local FreeLLMAPI gateway (github.com/tashfeenahmed/freellmapi), which routes across every free tier you have keys for and fails over when one is rate-limited. 'auto' follows its fallback chain; 'fusion' asks a panel of free models and has a judge merge them. To skip the gateway and use OpenRouter directly: baseUrl https://openrouter.ai/api/v1, model meta/muse-ember-1.1:free, apiKeyEnv OPENROUTER_API_KEY.",
-  "baseUrl": "http://127.0.0.1:3001/v1",
-  "model": "auto",
-  "apiKeyEnv": "FREELLMAPI_KEY",
+  "_comment": "The one place the model is chosen. Any OpenAI-compatible /chat/completions endpoint works: https anywhere, or http on 127.0.0.1. API keys are NEVER written here. Default: the local OmniRoute gateway (github.com/cheaper-inference/OmniRoute, run from ~/omniroute), which holds the provider keys itself and switches between the free AIs connected in its dashboard at http://127.0.0.1:20128. 'auto' picks the best one and fails over; 'auto/coding:free' stays on free models. An empty apiKeyEnv means the gateway needs no key, and is only allowed on 127.0.0.1. Alternatives: FreeLLMAPI (http://127.0.0.1:3001/v1, auto, FREELLMAPI_KEY) or OpenRouter (https://openrouter.ai/api/v1, openrouter/free, OPENROUTER_API_KEY).",
+  "baseUrl": "http://127.0.0.1:20128/v1",
+  "model": "auto/coding:free",
+  "apiKeyEnv": "",
   "timeoutSeconds": 180
 }

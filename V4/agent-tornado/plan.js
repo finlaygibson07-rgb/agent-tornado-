@@ -308,7 +308,9 @@ async function runPlan(dryRun) {
     }
     // a shell that exited non-zero answered, and failed: it is still owed
     const failedExit = record.ok && record.result && typeof record.result.exit === 'number' && record.result.exit !== 0;
-    step.state = record.ok && !failedExit ? 'ok' : 'error';
+    // a dry run only planned the step, so it is still owed: settling it here
+    // would leave execute with nothing to do
+    step.state = !record.ok || failedExit ? 'error' : (dryRun ? 'idle' : 'ok');
     step.output = record.ok
       ? (record.result.dryRun ? 'plan: ' + JSON.stringify(record.result.plan) : (record.result.output ?? JSON.stringify(record.result)))
       : record.error;

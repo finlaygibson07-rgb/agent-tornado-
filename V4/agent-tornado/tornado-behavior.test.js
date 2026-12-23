@@ -1540,7 +1540,9 @@ test('keeps the optional model path, through the bridge only', () => {
   assert.match(readWorkspaceFile('index.html'), /Content-Security-Policy[^>]*connect-src 'self';/);
   // the model is named in one place, and no key is ever written there
   const config = JSON.parse(readWorkspaceFile('model.config.json'));
-  assert.ok(config.model && config.apiKeyEnv && /^(https:\/\/|http:\/\/127\.0\.0\.1[:/])/.test(config.baseUrl));
+  assert.ok(config.model && /^(https:\/\/|http:\/\/127\.0\.0\.1[:/])/.test(config.baseUrl));
+  // only a gateway on this machine may go without a named key
+  assert.ok(config.apiKeyEnv || /^http:\/\/127\.0\.0\.1[:/]/.test(config.baseUrl));
   assert.ok(!/sk-[A-Za-z0-9]/.test(readWorkspaceFile('model.config.json')), 'a key was committed');
   assert.match(html, /id="use-llm"/);
   assert.match(html, /id="model"/);
@@ -1802,6 +1804,22 @@ test('a dry run never carries a confirmation', async () => {
     await runPlan(true);
   })()`);
   assert.deepEqual(confirmsSent(bridge), [false]);
+});
+
+test('a dry run leaves every step still to be executed', async () => {
+  const bridge = stubBridge({ tools: [ECHO] });
+  const page = loadSim({ fetch: bridge.fetch });
+  await flush();
+  const out = await page.run(`(async function () {
+    ${withEcho('')}build('echo one; echo two', null, 'test');
+    await runPlan(true);
+    const rehearsed = { states: plan.map(step => step.state), owed: pendingSteps().length };
+    await runPlan(false);
+    return { rehearsed, states: plan.map(step => step.state) };
+  })()`);
+  assert.deepEqual(toHost(out.rehearsed), { states: ['idle', 'idle'], owed: 2 }, 'a dry run settled a step it never ran');
+  assert.deepEqual(toHost(out.states), ['ok', 'ok']);
+  assert.equal(confirmsSent(bridge).length, 4, 'execute after a dry run sent nothing to the bridge');
 });
 
 /* --- a value the model chose is read before it runs ---------------------------- */
